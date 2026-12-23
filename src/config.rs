@@ -25,6 +25,9 @@ pub struct Config {
     /// True once this program has installed VB-Cable itself, so uninstall
     /// only offers to remove a cable that it put there.
     pub installed_cable: bool,
+    /// VB-Cable's spare "16ch" device, hidden so it cannot be picked by
+    /// mistake. Remembered so uninstall can show it again.
+    pub hidden_device: Option<String>,
 }
 
 impl Default for Config {
@@ -46,6 +49,7 @@ impl Default for Config {
             only_default_device: false,
             labels: BTreeMap::new(),
             installed_cable: false,
+            hidden_device: None,
         }
     }
 }

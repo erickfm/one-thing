@@ -410,6 +410,30 @@ pub fn run(out_path: &str) {
         Ok(detail) => report.check("default device can be put back", true, &detail),
         Err(detail) => report.check("default device can be put back", false, &detail),
     }
+    // Very last: it renames the devices and hides the spare one.
+    let (done, hidden) = audio::name_cable_devices();
+    std::thread::sleep(Duration::from_secs(1));
+    let names: Vec<String> = [Direction::Render, Direction::Capture]
+        .into_iter()
+        .filter_map(|d| {
+            let all = DeviceEnumerator::new().ok()?.get_device_collection(d).ok()?;
+            Some((&all).into_iter().filter_map(|x| x.ok()?.get_friendlyname().ok()).collect::<Vec<_>>())
+        })
+        .flatten()
+        .collect();
+    let renamed = names.iter().filter(|n| n.starts_with(audio::DEVICE_NAME)).count();
+    report.check(
+        "VB-Cable devices get a clear name",
+        done && renamed == 2 && hidden.is_some() && names.len() == 2,
+        &format!("devices now: {names:?}"),
+    );
+    let both_found = matches!(audio::find_device("CABLE Input", Direction::Render), Ok(Some(_)))
+        && matches!(audio::find_device("CABLE Output", Direction::Capture), Ok(Some(_)));
+    report.check("renamed devices are still found", both_found, "");
+    audio::restore_cable_names(hidden.as_deref());
+    std::thread::sleep(Duration::from_secs(1));
+    let back = matches!(audio::find_device("CABLE Output", Direction::Capture).ok().flatten().and_then(|d| d.get_friendlyname().ok()), Some(n) if n.starts_with("CABLE Output"));
+    report.check("names can be put back", back, "");
     let _ = writeln!(report.text, "{}", if report.failed { "RESULT: FAILED" } else { "RESULT: ok" });
     print!("{}", report.text);
     let _ = std::fs::write(out_path, &report.text);

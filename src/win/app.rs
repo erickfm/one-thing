@@ -20,14 +20,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, SetTimer, TranslateMessage, MSG,
 };
 
-/// What the Streamlabs source is called in every text.
-const SOURCE_NAME: &str = "VOD audio (no music)";
+/// What the Streamlabs source is called in every text; the device has the
+/// same name.
+const SOURCE_NAME: &str = audio::DEVICE_NAME;
 
 fn help_text() -> String {
+    let _ = wasapi::initialize_mta();
+    let device = audio::source_device_name();
     format!(
         "Streamlabs setup (one time)\n\n\
 1. Settings > Output: turn on \"Twitch VOD\".\n\
-2. Add a source: Audio Input Capture > CABLE Output. Name it \"{SOURCE_NAME}\".\n\
+2. Add a source: Audio Output Capture. Device: \"{device}\". Name it \"{SOURCE_NAME}\".\n\
 3. Gear above the mixer:\n\
       Desktop Audio: Stream only\n\
       {SOURCE_NAME}: VOD only\n\

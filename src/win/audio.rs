@@ -146,7 +146,7 @@ fn name_matches(name: &str, prefix: &str) -> bool {
 
 /// Any of VB-Cable's devices ("CABLE Input", "CABLE In 16ch", "CABLE Output").
 fn is_any_cable(name: &str, prefix: &str) -> bool {
-    name_matches(name, prefix) || name.to_lowercase().contains("vb-audio virtual cable")
+    name_matches(name, prefix) || name.to_lowercase().contains(CABLE_MAKER)
 }
 
 /// Ask Windows to schedule this thread as real-time audio, so a busy game or
@@ -175,15 +175,101 @@ pub fn default_output_name() -> Res<String> {
 }
 
 /// The device whose name starts with `prefix`.
+/// What VB-Cable's two devices are renamed to, so the thing to pick in the
+/// streaming app says what it is.
+pub const DEVICE_NAME: &str = "Everything except music";
+const CABLE_MAKER: &str = "vb-audio virtual cable";
+
+/// VB-Cable's main device of one kind (not its spare 16-channel one),
+/// whatever it is currently called.
+fn is_main_cable(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains(CABLE_MAKER) && !name.contains("16")
+}
+
 pub fn find_device(prefix: &str, direction: Direction) -> Res<Option<Device>> {
     let enumerator = DeviceEnumerator::new()?;
+    let mut renamed = None;
     for device in &enumerator.get_device_collection(direction)? {
         let device = device?;
-        if name_matches(&device.get_friendlyname()?, prefix) {
+        let name = device.get_friendlyname()?;
+        if name_matches(&name, prefix) {
             return Ok(Some(device));
         }
+        // "CABLE Input" and "CABLE Output" also mean the renamed devices.
+        if prefix.to_lowercase().starts_with("cable") && is_main_cable(&name) {
+            renamed = Some(device);
+        }
     }
-    Ok(None)
+    Ok(renamed)
+}
+
+fn cable_devices(direction: Direction) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let Ok(enumerator) = DeviceEnumerator::new() else { return found };
+    let Ok(devices) = enumerator.get_device_collection(direction) else { return found };
+    for device in &devices {
+        let Ok(device) = device else { continue };
+        if let (Ok(id), Ok(name)) = (device.get_id(), device.get_friendlyname()) {
+            if name.to_lowercase().contains(CABLE_MAKER) {
+                found.push((id, name));
+            }
+        }
+    }
+    found
+}
+
+/// Give VB-Cable's devices a name that says what they are for, and hide its
+/// spare 16-channel device. Returns true once nothing is left to do, and the
+/// id of a device it hid.
+pub fn name_cable_devices() -> (bool, Option<String>) {
+    let mut done = true;
+    let mut hidden = None;
+    for direction in [Direction::Render, Direction::Capture] {
+        for (id, name) in cable_devices(direction) {
+            if !is_main_cable(&name) {
+                match crate::win::defaults::set_visible(&id, false) {
+                    Ok(()) => {
+                        logln!("hid the spare device '{name}'");
+                        hidden = Some(id);
+                    }
+                    Err(e) => logln!("could not hide '{name}': {e}"),
+                }
+            } else if !name_matches(&name, DEVICE_NAME) {
+                match crate::win::defaults::rename(&id, DEVICE_NAME) {
+                    Ok(()) => logln!("renamed '{name}' to '{DEVICE_NAME}'"),
+                    Err(e) => {
+                        logln!("could not rename '{name}': {e}");
+                        done = false;
+                    }
+                }
+            }
+        }
+    }
+    (done, hidden)
+}
+
+/// Undo `name_cable_devices`, for an uninstall that leaves VB-Cable in place.
+pub fn restore_cable_names(hidden: Option<&str>) {
+    for (direction, original) in [(Direction::Render, "CABLE Input"), (Direction::Capture, "CABLE Output")] {
+        for (id, name) in cable_devices(direction) {
+            if name_matches(&name, DEVICE_NAME) {
+                let _ = crate::win::defaults::rename(&id, original);
+            }
+        }
+    }
+    if let Some(id) = hidden {
+        let _ = crate::win::defaults::set_visible(id, true);
+    }
+}
+
+/// The full name of the device to pick in the streaming app, as it reads on
+/// this PC right now.
+pub fn source_device_name() -> String {
+    match find_device("CABLE Input", Direction::Render).ok().flatten().and_then(|d| d.get_friendlyname().ok()) {
+        Some(name) => name,
+        None => format!("{DEVICE_NAME} (VB-Audio Virtual Cable)"),
+    }
 }
 
 /// Ids of the working devices of one kind that are not VB-Cable's.
@@ -255,7 +341,7 @@ pub fn sessions(cable_prefix: &str, only_default: bool) -> Res<Sessions> {
     for device in &enumerator.get_device_collection(Direction::Render)? {
         let Ok(device) = device else { continue };
         let is_cable =
-            device.get_friendlyname().map(|n| name_matches(&n, cable_prefix)).unwrap_or(false);
+            device.get_friendlyname().map(|n| is_any_cable(&n, cable_prefix)).unwrap_or(false);
         if !is_cable && only_default && device.get_id().ok() != default_id {
             continue;
         }
@@ -405,6 +491,9 @@ fn manage(shared: &Arc<Shared>) {
     // Proper app names, looked up once per exe name (None = has none).
     let mut labels: HashMap<String, Option<String>> = HashMap::new();
     let mut defaults_fixed_at: Option<Instant> = None;
+    // Renaming VB-Cable's devices: a few tries, then leave them be.
+    let mut naming_tries = 0;
+    let mut named_at: Option<Instant> = None;
     let mut logged_underruns = 0u64;
     let mut last_stats_log = Instant::now();
 
@@ -427,6 +516,19 @@ fn manage(shared: &Arc<Shared>) {
                 Sessions::default()
             }
         };
+        if naming_tries < 3
+            && lock(&shared.status).output == Output::Ok
+            && named_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))
+        {
+            named_at = Some(Instant::now());
+            let (done, hidden) = name_cable_devices();
+            naming_tries = if done { 3 } else { naming_tries + 1 };
+            if let Some(id) = hidden {
+                let mut config = lock(&shared.config);
+                config.hidden_device = Some(id);
+                let _ = config.save(&shared.config_path);
+            }
+        }
         // Retried now and then, in case Windows switches it again.
         if (found.cable_is_default || found.cable_is_default_mic)
             && defaults_fixed_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))

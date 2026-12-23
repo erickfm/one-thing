@@ -67,28 +67,78 @@ pub fn active(render: bool) -> Vec<String> {
     ids
 }
 
-/// Make a device the default for one role. Windows has no public call for
-/// this; this is the one its own Sound settings use, as other audio tools do.
-fn set_default(id: &str, role: ERole) -> windows::core::Result<()> {
+/// Windows has no public calls for changing the default device, renaming a
+/// device or hiding one. This is the interface its own Sound settings use,
+/// as other audio tools do. `call` gets the object and its table of methods.
+fn with_policy_config(
+    call: impl FnOnce(*mut c_void, *const *const c_void) -> HRESULT,
+) -> windows::core::Result<()> {
     const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
     const IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
-    // Position of SetDefaultEndpoint in the interface, and of Release.
-    const SET_DEFAULT_ENDPOINT: usize = 13;
     const RELEASE: usize = 2;
-    let id = HSTRING::from(id);
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let unknown: IUnknown = CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)?;
         let mut raw: *mut c_void = std::ptr::null_mut();
         unknown.query(&IPOLICY_CONFIG, &mut raw).ok()?;
         let vtable = *(raw as *const *const *const c_void);
-        let set: unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT =
-            std::mem::transmute(*vtable.add(SET_DEFAULT_ENDPOINT));
         let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtable.add(RELEASE));
-        let result = set(raw, PCWSTR(id.as_ptr()), role);
+        let result = call(raw, vtable);
         release(raw);
         result.ok()
     }
+}
+
+// Positions of the methods used, in the interface's table.
+const SET_PROPERTY_VALUE: usize = 12;
+const SET_DEFAULT_ENDPOINT: usize = 13;
+const SET_ENDPOINT_VISIBILITY: usize = 14;
+
+fn set_default(id: &str, role: ERole) -> windows::core::Result<()> {
+    let id = HSTRING::from(id);
+    with_policy_config(|raw, vtable| unsafe {
+        let set: unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT =
+            std::mem::transmute(*vtable.add(SET_DEFAULT_ENDPOINT));
+        set(raw, PCWSTR(id.as_ptr()), role)
+    })
+}
+
+/// Rename a device: the part of its name before the brackets.
+pub fn rename(id: &str, name: &str) -> windows::core::Result<()> {
+    #[repr(C)]
+    struct PropertyKey {
+        fmtid: GUID,
+        pid: u32,
+    }
+    /// A PROPVARIANT holding a text pointer (VT_LPWSTR).
+    #[repr(C)]
+    struct TextVariant {
+        vt: u16,
+        reserved: [u16; 3],
+        text: *const u16,
+        unused: usize,
+    }
+    const VT_LPWSTR: u16 = 31;
+    // PKEY_Device_DeviceDesc
+    let key = PropertyKey { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 2 };
+    let id = HSTRING::from(id);
+    let name = HSTRING::from(name);
+    let value = TextVariant { vt: VT_LPWSTR, reserved: [0; 3], text: name.as_ptr(), unused: 0 };
+    with_policy_config(|raw, vtable| unsafe {
+        let set: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *const PropertyKey, *const TextVariant) -> HRESULT =
+            std::mem::transmute(*vtable.add(SET_PROPERTY_VALUE));
+        set(raw, PCWSTR(id.as_ptr()), 0, &key, &value)
+    })
+}
+
+/// Show or hide a device in every list of sound devices.
+pub fn set_visible(id: &str, visible: bool) -> windows::core::Result<()> {
+    let id = HSTRING::from(id);
+    with_policy_config(|raw, vtable| unsafe {
+        let set: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT =
+            std::mem::transmute(*vtable.add(SET_ENDPOINT_VISIBILITY));
+        set(raw, PCWSTR(id.as_ptr()), visible as i32)
+    })
 }
 
 /// Make a device the default for everything (sound, media and calls).

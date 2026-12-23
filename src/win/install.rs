@@ -225,9 +225,8 @@ pub fn uninstall(args: &[String]) {
     crate::win::log::init(&std::env::temp_dir().join("one-thing-uninstall.log"));
     logln!("uninstalling one thing {}", env!("CARGO_PKG_VERSION"));
     // Only offer to remove a cable this program installed.
-    let we_installed_cable = crate::config::Config::load(&data_dir().join("config.json"))
-        .map(|c| c.installed_cable)
-        .unwrap_or(false);
+    let config = crate::config::Config::load(&data_dir().join("config.json")).unwrap_or_default();
+    let we_installed_cable = config.installed_cable;
     let _ = wasapi::initialize_mta();
     let cable_present = matches!(
         crate::win::audio::find_device("CABLE Input", wasapi::Direction::Render),
@@ -251,6 +250,10 @@ pub fn uninstall(args: &[String]) {
     }
     let _ = std::fs::remove_file(start_menu_shortcut());
 
+    if cable_present && !remove_cable {
+        // VB-Cable stays: give its devices their own names back.
+        crate::win::audio::restore_cable_names(config.hidden_device.as_deref());
+    }
     let mut restart = "";
     if remove_cable {
         match crate::win::cable::uninstall() {

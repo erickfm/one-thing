@@ -42,33 +42,31 @@ per-app capture turn noisy during long sessions.
 
 1. **Settings > Output**: turn on **Twitch VOD** (in Simple mode, turn on
    "Advanced encoder settings" first). It is not available when multistreaming.
-2. Add a source: **Audio Input Capture**, device
-   **CABLE Output (VB-Audio Virtual Cable)**. Name it
-   **VOD audio (no music)**. Add the same source to every scene you stream
-   with (Add Source > add existing).
+2. Add a source: **Audio Output Capture** (or Audio Input Capture; either
+   works). Pick the device **Everything except music**, and give the source
+   the same name. Add it to every scene you stream with.
 3. Open **Advanced Audio Settings** (the gear above the mixer):
    | Source | Stream track | VOD track |
    |---|---|---|
    | Desktop Audio | on | **off** (this is what keeps music out) |
-   | VOD audio (no music) | **off** | on |
+   | Everything except music | **off** | on |
    | Mic | on | on |
 4. Click the tray icon and tick every app that plays music.
-5. Check it: play only a song. The "VOD audio (no music)" meter must stay
+5. Check it: play only a song. The "Everything except music" meter must stay
    still while Desktop Audio moves. Then play a game or a video: both move.
 6. Do a two-minute test stream with a song playing, then watch the VOD.
 
-So in the Streamlabs mixer you end up with **Desktop Audio** (everything, live
-only), **VOD audio (no music)** (everything except music, VOD only) and your
-**Mic**. The name of the second one is yours to choose; the device behind it
-is always "CABLE Output (VB-Audio Virtual Cable)", which is VB-Cable's own
-name.
+One thing renames VB-Cable's devices to **Everything except music** so the
+right one is obvious, and hides VB-Cable's spare "16ch" device. There is no
+music-only device: Desktop Audio carries everything, music included, which is
+why it goes to the stream only.
 
 OBS Studio works the same way: enable **Twitch VOD Track** in Settings >
 Output, and use tracks 1 (stream) and 2 (VOD) in Advanced Audio Properties.
 
 If Streamlabs will not let you turn the stream track off for a source, use
-this instead: disable Desktop Audio in Settings > Audio, leave "VOD audio (no
-music)" on both tracks, and add the music app with Streamlabs' own
+this instead: disable Desktop Audio in Settings > Audio, leave "Everything except
+music" on both tracks, and add the music app with Streamlabs' own
 **Application Audio Capture** source with its VOD track off.
 
 ## Using it
@@ -104,7 +102,7 @@ Things to know:
 - **The streaming app itself is never captured**, because its own sources
   already go to both tracks.
 - **The VOD's desktop audio runs roughly 50 to 80 milliseconds late.** If you
-  notice, give the "VOD audio (no music)" source a negative sync offset.
+  notice, give the "Everything except music" source a negative sync offset.
 - **If the settings file is damaged**, one thing pauses the mix and asks you
   to tick your music apps again, rather than guess that nothing is music.
 - **This only affects the VOD.** Music played live can still get a DMCA
