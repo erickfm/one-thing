@@ -95,7 +95,7 @@ pub fn run(out_path: &str) {
         out,
         "\nper-app capture test: {}",
         match worker.join() {
-            Ok(Ok(frames)) => format!("OK ({frames} frames)"),
+            Ok(Ok(stats)) => format!("OK ({} frames)", stats.frames),
             Ok(Err(e)) => format!("FAILED: {e}"),
             Err(_) => "FAILED: crashed".to_string(),
         }

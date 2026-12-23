@@ -25,6 +25,9 @@ pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 /// music app started by an already-captured app can be heard in the mix.
 const POLL: Duration = Duration::from_millis(250);
 
+/// Capture buffer size, in 100 ns units (100 ms).
+pub const CAPTURE_BUFFER_HNS: i64 = 1_000_000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Output {
     /// Not connected yet.
@@ -68,7 +71,35 @@ impl Status {
     }
 }
 
+/// Counters from the thread that plays into the cable.
+#[derive(Default)]
+pub struct RenderStats {
+    /// Times the device ran completely out of audio (an audible gap).
+    pub underruns: AtomicU64,
+    /// Longest wait between two refills, in milliseconds.
+    pub max_gap_ms: AtomicU64,
+}
+
+impl RenderStats {
+    pub fn summary(&self) -> String {
+        format!(
+            "output ran dry {} times, longest wait between refills {} ms",
+            self.underruns.load(Ordering::Relaxed),
+            self.max_gap_ms.load(Ordering::Relaxed)
+        )
+    }
+}
+
+/// What a capture saw.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureStats {
+    pub frames: u64,
+    /// Times Windows reported that captured audio was lost.
+    pub lost: u64,
+}
+
 pub struct Shared {
+    pub render_stats: RenderStats,
     pub config: Mutex<Config>,
     pub config_path: PathBuf,
     pub status: Mutex<Status>,
@@ -83,6 +114,7 @@ pub struct Shared {
 impl Shared {
     pub fn new(config: Config, config_path: PathBuf) -> Shared {
         Shared {
+            render_stats: RenderStats::default(),
             config: Mutex::new(config),
             config_path,
             status: Mutex::new(Status::default()),
@@ -196,21 +228,27 @@ pub fn pump_capture(
     client: &AudioClient,
     sink: &mut dyn FnMut(&[f32]),
     should_stop: &dyn Fn() -> bool,
-) -> Res<u64> {
+) -> Res<CaptureStats> {
     let event = client.set_get_eventhandle()?;
     let capture = client.get_audiocaptureclient()?;
     client.start_stream()?;
 
     let mut bytes: VecDeque<u8> = VecDeque::new();
     let mut samples: Vec<f32> = Vec::new();
-    let mut frames = 0u64;
+    let mut stats = CaptureStats::default();
+    let mut first_packet = true;
     while !should_stop() {
         // A timeout just means nothing is playing; keep waiting.
         if event.wait_for_event(200).is_err() {
             continue;
         }
         while capture.get_next_packet_size()?.unwrap_or(0) > 0 {
-            capture.read_from_device_to_deque(&mut bytes)?;
+            let info = capture.read_from_device_to_deque(&mut bytes)?;
+            // The first packet of a stream is always marked as a break.
+            if info.flags.data_discontinuity && !first_packet {
+                stats.lost += 1;
+            }
+            first_packet = false;
         }
         if bytes.is_empty() {
             continue;
@@ -220,25 +258,33 @@ pub fn pump_capture(
         samples
             .extend(data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
         bytes.clear();
-        frames += (samples.len() / CHANNELS) as u64;
+        stats.frames += (samples.len() / CHANNELS) as u64;
         sink(&samples);
     }
     let _ = client.stop_stream();
-    Ok(frames)
+    Ok(stats)
 }
 
 /// Capture one process and everything it started, until told to stop.
-/// Returns frames captured.
 pub fn capture_loop(
     pid: u32,
     sink: &mut dyn FnMut(&[f32]),
     should_stop: &dyn Fn() -> bool,
-) -> Res<u64> {
+) -> Res<CaptureStats> {
     let _ = initialize_mta();
-    let mut client = AudioClient::new_application_loopback_client(pid, true)?;
-    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
-    client.initialize_client(&format(), Direction::Capture, mode, None)?;
-    pump_capture(&client, sink, should_stop)
+    // Ask for 100 ms of buffer so a late wake-up loses nothing. This adds no
+    // delay: audio is read as soon as it arrives. If Windows refuses the
+    // size, fall back to its default.
+    let mut last_error = None;
+    for buffer_duration_hns in [CAPTURE_BUFFER_HNS, 0] {
+        let mut client = AudioClient::new_application_loopback_client(pid, true)?;
+        let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns };
+        match client.initialize_client(&format(), Direction::Capture, mode, None) {
+            Ok(()) => return pump_capture(&client, sink, should_stop),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    Err(last_error.expect("tried at least once").into())
 }
 
 struct Capture {
@@ -275,8 +321,8 @@ fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>) -> Capture {
                 .map_err(|e| e.to_string())
         }));
         match result {
-            Ok(Ok(frames)) => {
-                logln!("capture stop: {name} (pid {pid}), {frames} frames, {:?}", buf.stats())
+            Ok(Ok(stats)) => {
+                logln!("capture stop: {name} (pid {pid}), {stats:?}, {:?}", buf.stats())
             }
             Ok(Err(e)) => logln!("capture error: {name} (pid {pid}): {e}"),
             Err(_) => logln!("capture crashed: {name} (pid {pid})"),
@@ -294,6 +340,8 @@ fn manage(shared: &Arc<Shared>) {
     // Keyed by (pid, creation time) so a reused pid counts as a new process.
     let mut captures: HashMap<(u32, u64), Capture> = HashMap::new();
     let mut retry_at: HashMap<(u32, u64), Instant> = HashMap::new();
+    let mut logged_underruns = 0u64;
+    let mut last_stats_log = Instant::now();
 
     while !shared.quit.load(Ordering::Relaxed) {
         let (music, ignore, prefix, only_default) = {
@@ -376,6 +424,14 @@ fn manage(shared: &Arc<Shared>) {
             status.failed = retry_at.keys().filter_map(|k| wanted.get(k).cloned()).collect();
         }
 
+        // Note output trouble in the log as it happens.
+        let dry = shared.render_stats.underruns.load(Ordering::Relaxed);
+        if dry != logged_underruns && last_stats_log.elapsed() > Duration::from_secs(30) {
+            logln!("{}", shared.render_stats.summary());
+            logged_underruns = dry;
+            last_stats_log = Instant::now();
+        }
+
         // The tray thread unparks us when the music list changes.
         std::thread::park_timeout(POLL);
     }
@@ -404,6 +460,7 @@ pub fn render_to(
     mixer: &Mixer,
     should_stop: &dyn Fn() -> bool,
     on_started: &dyn Fn(),
+    stats: &RenderStats,
 ) -> Res<()> {
     let mut client = device.get_iaudioclient()?;
     // 20 ms of device buffer: enough to ride out scheduling hiccups.
@@ -411,17 +468,27 @@ pub fn render_to(
     client.initialize_client(&format(), Direction::Render, mode, None)?;
     let event = client.set_get_eventhandle()?;
     let render = client.get_audiorenderclient()?;
+    let buffer_frames = client.get_buffer_size()? as usize;
     client.start_stream()?;
     on_started();
 
     let mut samples: Vec<f32> = Vec::new();
     let mut bytes: Vec<u8> = Vec::new();
+    let mut last_fill: Option<Instant> = None;
     while !should_stop() {
         event.wait_for_event(2000)?;
         let frames = client.get_available_space_in_frames()? as usize;
         if frames == 0 {
             continue;
         }
+        if let Some(last) = last_fill {
+            stats.max_gap_ms.fetch_max(last.elapsed().as_millis() as u64, Ordering::Relaxed);
+            // The whole buffer being free means the device had nothing left.
+            if frames >= buffer_frames {
+                stats.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        last_fill = Some(Instant::now());
         samples.resize(frames * CHANNELS, 0.0);
         mixer.mix(&mut samples);
         bytes.clear();
@@ -446,6 +513,7 @@ fn render_once(shared: &Shared) -> Result<(), (Output, String)> {
             logln!("playing the mix into '{name}'");
             lock(&shared.status).output = Output::Ok;
         },
+        &shared.render_stats,
     )
     .map_err(|e| (Output::Error, e.to_string()))
 }

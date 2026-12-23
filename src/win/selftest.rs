@@ -98,7 +98,10 @@ fn listen_to_tree(pid: u32, dur: Duration) -> Result<Vec<f32>, String> {
         audio::capture_loop(pid, &mut |s| c.push(s), &|| started.elapsed() >= dur)
             .map_err(|e| e.to_string())
     });
-    worker.join().map_err(|_| "capture thread crashed".to_string())??;
+    let stats = worker.join().map_err(|_| "capture thread crashed".to_string())??;
+    if stats.lost > 0 {
+        return Err(format!("capture lost audio {} times", stats.lost));
+    }
     Ok(collector.take())
 }
 
@@ -161,16 +164,21 @@ fn test_cable_round_trip(report: &mut Report) {
         let cable_in = audio::find_device("CABLE Input", Direction::Render)
             .map_err(|e| e.to_string())?
             .ok_or("CABLE Input disappeared")?;
-        audio::render_to(&cable_in, &render_mixer, &|| render_stop.load(Ordering::Relaxed), &|| {})
+        let stats = audio::RenderStats::default();
+        audio::render_to(&cable_in, &render_mixer, &|| render_stop.load(Ordering::Relaxed), &|| {}, &stats)
+            .map(|_| stats.summary())
             .map_err(|e| e.to_string())
     });
 
     std::thread::sleep(Duration::from_secs(1));
     let collector = Collector::default();
     let c = collector.clone();
-    let recorded = (|| -> audio::Res<u64> {
+    let recorded = (|| -> audio::Res<audio::CaptureStats> {
         let mut client = cable_out.get_iaudioclient()?;
-        let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
+        let mode = StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: audio::CAPTURE_BUFFER_HNS,
+        };
         client.initialize_client(&audio::format(), Direction::Capture, mode, None)?;
         let started = Instant::now();
         audio::pump_capture(&client, &mut |s| c.push(s), &|| {
@@ -181,14 +189,20 @@ fn test_cable_round_trip(report: &mut Report) {
     let _ = feeder.join();
     let render_result = renderer.join().unwrap_or_else(|_| Err("render thread crashed".into()));
 
-    if let Err(e) = recorded {
-        report.line("FAIL", NAME, &format!("could not record CABLE Output: {e}"));
-        return;
-    }
-    if let Err(e) = render_result {
-        report.line("FAIL", NAME, &format!("could not play into CABLE Input: {e}"));
-        return;
-    }
+    let recorder = match recorded {
+        Ok(stats) => stats,
+        Err(e) => {
+            report.line("FAIL", NAME, &format!("could not record CABLE Output: {e}"));
+            return;
+        }
+    };
+    let render_summary = match render_result {
+        Ok(summary) => summary,
+        Err(e) => {
+            report.line("FAIL", NAME, &format!("could not play into CABLE Input: {e}"));
+            return;
+        }
+    };
     let samples = collector.take();
     let level = tone_level(&samples, FREQ, SR);
     // The tone should be steady: compare 100 ms slices.
@@ -208,8 +222,10 @@ fn test_cable_round_trip(report: &mut Report) {
         level > HEARD && stats.underruns == 0 && stats.trims == 0 && weak_slices == 0,
         &format!(
             "tone level {level:.3} (sent {TONE_AMPLITUDE}), weakest 100 ms slice {weakest:.3}, \
-             {weak_slices}/{} slices weak {weak:?}, {stats:?}",
-            levels.len()
+             {weak_slices}/{} slices weak {weak:?}; mixer {stats:?}; {render_summary}; \
+             recorder lost audio {} times",
+            levels.len(),
+            recorder.lost
         ),
     );
 }
@@ -300,144 +316,90 @@ fn test_music_exclusion(report: &mut Report) {
     let _ = output.join();
 }
 
-/// 4. Does capturing "a process and everything it started" include a
-/// grandchild whose parent has exited? The plan's safety rules assume we
-/// cannot tell, so this is reported for information.
-fn test_orphan_semantics(report: &mut Report) {
+/// 4. What exactly does "a process and everything it started" cover?
+/// Each case plays a tone from a process related to this one in a different
+/// way and listens to this process's tree. Reported for information; the
+/// direct child that already exists is the one case that must work.
+fn test_tree_semantics(report: &mut Report) {
     const FREQ: f32 = 660.0;
     let Ok(exe) = std::env::current_exe() else { return };
     let me = std::process::id();
-    let spawn = |mode: &str, secs: &str| {
-        std::process::Command::new(&exe).args([mode, secs, &FREQ.to_string()]).spawn()
-    };
+    let freq = FREQ.to_string();
 
-    // Control: a direct child must be heard, or the method proves nothing.
-    let control = match spawn("--tone", "5") {
-        Ok(mut child) => {
-            std::thread::sleep(Duration::from_millis(1500));
-            let heard = listen_to_tree(me, Duration::from_secs(2)).map(|s| tone_level(&s, FREQ, SR));
-            let _ = child.wait();
-            heard
-        }
-        Err(e) => Err(e.to_string()),
-    };
-    let control_level = match control {
-        Ok(level) => level,
-        Err(e) => {
-            report.line("INFO", "tree capture includes a direct child", &format!("could not test: {e}"));
-            return;
-        }
-    };
-    report.check(
-        "tree capture includes a direct child",
-        control_level > HEARD,
-        &format!("tone level {control_level:.3}"),
-    );
+    // (description, arguments, started before the capture?, must be heard?)
+    let cases: [(&str, [&str; 4], bool, bool); 5] = [
+        ("a child started before the capture", ["--tone", "4", &freq, "0"], true, true),
+        ("a child started during the capture", ["--tone", "4", &freq, "0"], false, false),
+        (
+            "a grandchild (parent still running) started before the capture",
+            ["--tone-orphan", "4", &freq, "4.5"],
+            true,
+            false,
+        ),
+        (
+            "a grandchild (parent still running) started during the capture",
+            ["--tone-orphan", "4", &freq, "4.5"],
+            false,
+            false,
+        ),
+        (
+            "a grandchild whose parent exited, started before the capture",
+            ["--tone-orphan", "4", &freq, "0"],
+            true,
+            false,
+        ),
+    ];
 
-    // The middle process exits immediately, orphaning the tone process.
-    if let Ok(mut middle) = spawn("--tone-orphan", "5") {
-        let _ = middle.wait();
-        std::thread::sleep(Duration::from_millis(1500));
-        match listen_to_tree(me, Duration::from_secs(2)) {
-            Ok(samples) => {
-                let level = tone_level(&samples, FREQ, SR);
+    for (what, args, before, required) in cases {
+        let spawn = || std::process::Command::new(&exe).args(args).spawn();
+        let heard: Result<f32, String> = if before {
+            match spawn() {
+                Ok(_) => {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    listen_to_tree(me, Duration::from_secs(2)).map(|s| tone_level(&s, FREQ, SR))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            let collector = Collector::default();
+            let c = collector.clone();
+            let started = Instant::now();
+            let listener = std::thread::spawn(move || {
+                audio::capture_loop(me, &mut |s| c.push(s), &|| {
+                    started.elapsed() >= Duration::from_secs(5)
+                })
+                .map_err(|e| e.to_string())
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            let spawned = spawn().map_err(|e| e.to_string());
+            let result = listener.join().unwrap_or_else(|_| Err("capture thread crashed".into()));
+            let samples = collector.take();
+            // Listen to seconds 2.5 to 4, when the tone is certainly playing.
+            let (from, to) = (SAMPLE_RATE * 5 / 2, SAMPLE_RATE * 4);
+            match (spawned, result) {
+                (Err(e), _) | (_, Err(e)) => Err(e),
+                _ if samples.len() < to => Err("too little audio captured".to_string()),
+                _ => Ok(tone_level(&samples[from..to], FREQ, SR)),
+            }
+        };
+        // Let the tone and any lingering parent finish before the next case.
+        std::thread::sleep(Duration::from_secs(3));
+
+        let name = format!("tree capture includes {what}");
+        match heard {
+            Ok(level) if required => report.check(&name, level > HEARD, &format!("tone level {level:.3}")),
+            Ok(level) => {
                 let answer = if level > HEARD {
-                    "YES, it is still captured"
+                    "YES"
                 } else if level < SILENT {
-                    "NO, it is not captured"
+                    "NO"
                 } else {
                     "UNCLEAR"
                 };
-                report.line(
-                    "INFO",
-                    "tree capture includes a grandchild whose parent exited",
-                    &format!("{answer} (tone level {level:.4})"),
-                );
+                report.line("INFO", &name, &format!("{answer} (tone level {level:.4})"));
             }
-            Err(e) => report.line("INFO", "orphan test", &format!("could not test: {e}")),
+            Err(e) => report.line(if required { "FAIL" } else { "INFO" }, &name, &format!("could not test: {e}")),
         }
-        std::thread::sleep(Duration::from_secs(3));
-    }
-
-    // The same, but the capture is already running when the grandchild
-    // starts (its parent is alive for a moment, as with an app's updater).
-    let collector = Collector::default();
-    let c = collector.clone();
-    let started = Instant::now();
-    let listener = std::thread::spawn(move || {
-        audio::capture_loop(me, &mut |s| c.push(s), &|| started.elapsed() >= Duration::from_secs(5))
-            .map_err(|e| e.to_string())
-    });
-    std::thread::sleep(Duration::from_secs(1));
-    if let Ok(mut middle) = spawn("--tone-orphan", "3.5") {
-        let _ = middle.wait();
-    }
-    let result = listener.join().unwrap_or_else(|_| Err("capture thread crashed".into()));
-    let samples = collector.take();
-    // Listen to seconds 2.5 to 4, when the tone is certainly playing.
-    let (from, to) = (SAMPLE_RATE * 5 / 2, SAMPLE_RATE * 4);
-    match result {
-        Ok(_) if samples.len() >= to => {
-            let level = tone_level(&samples[from..to], FREQ, SR);
-            let answer = if level > HEARD {
-                "YES, it is captured"
-            } else if level < SILENT {
-                "NO, it is not captured"
-            } else {
-                "UNCLEAR"
-            };
-            report.line(
-                "INFO",
-                "running tree capture picks up a grandchild started through a short-lived parent",
-                &format!("{answer} (tone level {level:.4})"),
-            );
-        }
-        Ok(_) => report.line("INFO", "running-capture orphan test", "too little audio captured"),
-        Err(e) => report.line("INFO", "running-capture orphan test", &format!("could not test: {e}")),
-    }
-    std::thread::sleep(Duration::from_secs(1));
-
-    // Last case: the grandchild is already playing, and being captured,
-    // when its parent exits. Is it dropped from the capture?
-    let collector = Collector::default();
-    let c = collector.clone();
-    let started = Instant::now();
-    let listener = std::thread::spawn(move || {
-        audio::capture_loop(me, &mut |s| c.push(s), &|| started.elapsed() >= Duration::from_secs(7))
-            .map_err(|e| e.to_string())
-    });
-    std::thread::sleep(Duration::from_millis(500));
-    // Tone for 6 s; the middle process stays alive for the first 3 s.
-    let middle = std::process::Command::new(&exe)
-        .args(["--tone-orphan", "6", &FREQ.to_string(), "3"])
-        .spawn();
-    if let Ok(mut middle) = middle {
-        let _ = middle.wait();
-    }
-    let result = listener.join().unwrap_or_else(|_| Err("capture thread crashed".into()));
-    let samples = collector.take();
-    // Parent alive: seconds 2 to 3. Parent gone: seconds 5 to 6.
-    match result {
-        Ok(_) if samples.len() >= SAMPLE_RATE * 6 => {
-            let before = tone_level(&samples[SAMPLE_RATE * 2..SAMPLE_RATE * 3], FREQ, SR);
-            let after = tone_level(&samples[SAMPLE_RATE * 5..SAMPLE_RATE * 6], FREQ, SR);
-            let answer = if before < HEARD {
-                "UNCLEAR, it was never captured"
-            } else if after > HEARD {
-                "NO, it stays in the capture"
-            } else if after < SILENT {
-                "YES, it is dropped"
-            } else {
-                "UNCLEAR"
-            };
-            report.line(
-                "INFO",
-                "a grandchild already being captured is dropped when its parent exits",
-                &format!("{answer} (tone level {before:.4} with parent alive, {after:.4} after)"),
-            );
-        }
-        Ok(_) => report.line("INFO", "late-orphan test", "too little audio captured"),
-        Err(e) => report.line("INFO", "late-orphan test", &format!("could not test: {e}")),
     }
 }
 
@@ -447,7 +409,7 @@ pub fn run(out_path: &str) {
     let _ = writeln!(report.text, "one thing {} self-test", env!("CARGO_PKG_VERSION"));
     test_cable_round_trip(&mut report);
     test_music_exclusion(&mut report);
-    test_orphan_semantics(&mut report);
+    test_tree_semantics(&mut report);
     let _ = writeln!(report.text, "{}", if report.failed { "RESULT: FAILED" } else { "RESULT: ok" });
     print!("{}", report.text);
     let _ = std::fs::write(out_path, &report.text);
