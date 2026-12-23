@@ -272,6 +272,54 @@ fn record_playback_device(music: bool, dur: Duration) -> Result<Vec<f32>, String
     Ok(collector.take())
 }
 
+/// Can both of VB-Cable's playback devices be open at once, in either order?
+fn probe_two_devices(report: &mut Report) {
+    let open = |music: bool, stop: Arc<AtomicBool>| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let handle = std::thread::spawn(move || {
+            let _ = initialize_mta();
+            let found = if music { audio::find_music_device() } else { audio::find_device("CABLE Input", Direction::Render) };
+            let result = (|| -> Result<(), String> {
+                let device = found.map_err(|e| e.to_string())?.ok_or("not found")?;
+                let mixer = Mixer::new();
+                let stats = audio::RenderStats::default();
+                let started = tx.clone();
+                audio::render_to(&device, &mixer, &|| stop.load(Ordering::Relaxed), &move || {
+                    let _ = started.send("started".into());
+                }, &stats)
+                .map_err(|e| e.to_string())
+            })();
+            if let Err(e) = result {
+                let _ = tx.send(e);
+            }
+        });
+        let said = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| "no answer".into());
+        (handle, said)
+    };
+    let tonegen = procs::snapshot().values().any(|p| p.name == "tonegen.exe");
+    let mut lines = vec![format!("tonegen running: {tonegen}")];
+    for order in [[false, true], [true, false]] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for music in order {
+            let (handle, said) = open(music, stop.clone());
+            lines.push(format!("{}: {said}", if music { "music" } else { "main" }));
+            handles.push(handle);
+        }
+        for music in order {
+            let heard = record_playback_device(music, Duration::from_millis(500)).map(|v| v.len());
+            lines.push(format!("listen {}: {heard:?}", if music { "music" } else { "main" }));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            let _ = h.join();
+        }
+        lines.push("--".into());
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    report.line("INFO", "opening both devices", &lines.join("; "));
+}
+
 /// The two mixes go to two devices. Does each device carry only its own mix,
 /// as a streaming app capturing that device would hear it?
 fn test_two_devices(report: &mut Report) {
@@ -505,6 +553,7 @@ pub fn run(out_path: &str) {
         Ok(detail) => report.check("default device can be put back", true, &detail),
         Err(detail) => report.check("default device can be put back", false, &detail),
     }
+    probe_two_devices(&mut report);
     test_two_devices(&mut report);
     // Very last: it renames the devices.
     let done = audio::name_cable_devices();
