@@ -23,18 +23,22 @@ for the live track.
    [latest release](../../releases/latest) and run it.
 2. Windows may show "Windows protected your PC" because the file is not
    signed. Click **More info**, then **Run anyway**.
-3. It copies itself to `%LOCALAPPDATA%\one thing`, starts with Windows, and
-   shows a round icon in the system tray.
+3. It installs itself: it starts with Windows, appears in the Start menu and
+   in Windows' installed apps list, and shows a round icon next to the clock.
+   Windows may hide the icon behind the **^** arrow; drag it onto the taskbar.
+   You can delete the downloaded file afterwards.
 4. It offers to download and install
    [VB-Cable](https://vb-audio.com/Cable/), the free virtual audio device it
    plays into. It checks the download is signed by VB-Audio first. Approve the
-   administrator and driver prompts. If the icon does not turn green within a
-   minute, restart Windows.
+   permission prompts. It then tells you whether VB-Cable is working or
+   Windows needs a restart, and shows the Streamlabs steps below.
 5. **Keep your headphones or speakers as the Windows output device.** If
    Windows switches the output to "CABLE Input" after the install, switch it
-   back; one thing warns you when this happens.
+   back. The same goes for the microphone and "CABLE Output". One thing warns
+   you about either and offers to open Windows' sound settings.
 
-To update, download the new exe and run it; it replaces the running copy.
+To update, download the new exe and run it; it replaces the running copy and
+keeps your settings.
 
 Requires Windows 10 version 2004 or later. Windows 11 24H2 or later is
 recommended, because earlier versions have a Windows bug that can make
@@ -43,23 +47,34 @@ per-app capture turn noisy during long sessions.
 ## Streamlabs Desktop setup (one time)
 
 1. **Settings > Output**: turn on **Twitch VOD** (in Simple mode, turn on
-   "Advanced encoder settings" first).
+   "Advanced encoder settings" first). It is not available when multistreaming.
 2. Add a source: **Audio Input Capture**, device
-   **CABLE Output (VB-Audio Virtual Cable)**. Name it "VOD desktop audio".
+   **CABLE Output (VB-Audio Virtual Cable)**. Name it
+   **VOD audio (no music)**. Add the same source to every scene you stream
+   with (Add Source > add existing).
 3. Open **Advanced Audio Settings** (the gear above the mixer):
    | Source | Stream track | VOD track |
    |---|---|---|
-   | Desktop Audio | on | **off** |
-   | VOD desktop audio | **off** | on |
+   | Desktop Audio | on | **off** (this is what keeps music out) |
+   | VOD audio (no music) | **off** | on |
    | Mic | on | on |
 4. Click the tray icon and tick every app that plays music.
+5. Check it: play only a song. The "VOD audio (no music)" meter must stay
+   still while Desktop Audio moves. Then play a game or a video: both move.
+6. Do a two-minute test stream with a song playing, then watch the VOD.
+
+So in the Streamlabs mixer you end up with **Desktop Audio** (everything, live
+only), **VOD audio (no music)** (everything except music, VOD only) and your
+**Mic**. The name of the second one is yours to choose; the device behind it
+is always "CABLE Output (VB-Audio Virtual Cable)", which is VB-Cable's own
+name.
 
 OBS Studio works the same way: enable **Twitch VOD Track** in Settings >
 Output, and use tracks 1 (stream) and 2 (VOD) in Advanced Audio Properties.
 
 If Streamlabs will not let you turn the stream track off for a source, use
-this instead: disable Desktop Audio in Settings > Audio, leave "VOD desktop
-audio" on both tracks, and add the music app with Streamlabs' own
+this instead: disable Desktop Audio in Settings > Audio, leave "VOD audio (no
+music)" on both tracks, and add the music app with Streamlabs' own
 **Application Audio Capture** source with its VOD track off.
 
 ## Using it
@@ -68,10 +83,12 @@ Click the tray icon. Apps that are playing audio are listed by name; tick the
 ones that are music. The choice is remembered. You can tick more than one.
 "How to set up Streamlabs…" in the same menu shows the steps above.
 
-- **Green icon**: the mix is playing into VB-Cable and nothing is bypassing it.
-- **Red icon**: something needs attention. The top line of the menu says
-  what: VB-Cable is missing or failing, Windows' output device is the cable,
-  a music app is playing straight into the cable, or the mix is paused.
+- **Green icon with a 1**: working, and at least one music app is ticked.
+- **Red icon with a !**: something needs attention. The top line of the menu
+  says what: no music app is ticked yet, VB-Cable is missing or not
+  responding, Windows is using the cable as its output or microphone, a music
+  app is playing straight into the cable, an app is not reaching the VOD, or
+  one thing is paused.
 
 Things to know:
 
@@ -93,7 +110,7 @@ Things to know:
 - **The streaming app itself is never captured**, because its own sources
   already go to both tracks.
 - **The VOD's desktop audio runs roughly 50 to 80 milliseconds late.** If you
-  notice, give the "VOD desktop audio" source a negative sync offset.
+  notice, give the "VOD audio (no music)" source a negative sync offset.
 - **If the settings file is damaged**, one thing pauses the mix and asks you
   to tick your music apps again, rather than guess that nothing is music.
 - **This only affects the VOD.** Music played live can still get a DMCA
@@ -105,15 +122,16 @@ One thing can report the song that is playing. It reads Windows' own media
 controls, so it works with Tidal, Spotify, YouTube Music in a browser, and
 most other players, and it replaces the old `getSpotifySong.js` script.
 
-- **MixItUp:** in the External Program action, run
-  `%LOCALAPPDATA%\one thing\one-thing.exe` with the argument `--song`. It
-  prints `Now playing: SONG by ARTIST`, or `No track is currently playing.`,
-  the same wording as the old script.
+- **MixItUp:** tray menu > **Song command for MixItUp…** shows the exact
+  program path and argument (`--song`) to put in an External Program action.
+  It prints `Now playing: SONG by ARTIST`, or `No track is currently
+  playing.`, the same wording as the old script.
 - **Text file:** while the tray app runs it keeps
   `%LOCALAPPDATA%\one thing\now-playing.txt` up to date, for a text source
   that reads from a file.
 
-If several things are playing, the apps ticked as music win.
+Once music apps are ticked, only they are reported, so a video playing in
+another app is never announced as the song.
 
 ## If something is wrong
 
@@ -124,11 +142,21 @@ If several things are playing, the apps ticked as music win.
   `only_default_device`, and `output_device`, the start of the playback
   device name to play into). Quit one thing before editing it by hand.
 
-## Uninstall
+## Uninstall and reinstall
 
-Untick **Start with Windows**, choose **Quit**, and delete
-`%LOCALAPPDATA%\one thing`. VB-Cable is removed separately from Windows'
-installed apps list.
+Tray menu > **Uninstall…**, or Windows Settings > Apps > Installed apps >
+**one thing** > Uninstall. It asks once, then removes everything it added: the
+program, its settings and log, the Start menu shortcut, the start-with-Windows
+entry and the installed-apps entry. If one thing installed VB-Cable it also
+offers to remove that (needs administrator permission and a restart).
+
+Afterwards, in Streamlabs, turn Desktop Audio's VOD track back **on** and
+delete the "VOD audio (no music)" source, or your VODs will have no desktop
+sound.
+
+To reinstall, run the downloaded `one-thing.exe` again. It starts from
+scratch, so tick your music apps again; the Streamlabs setup does not need
+redoing if you left it in place.
 
 ## How it works
 

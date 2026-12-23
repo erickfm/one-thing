@@ -109,8 +109,13 @@ pub fn autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(enabled: bool) {
-    // Normally the installed copy; a --portable copy registers itself.
-    let exe = std::env::current_exe().unwrap_or_else(|_| installed_exe());
+    // The installed copy if there is one; a --portable copy registers itself.
+    let installed = installed_exe();
+    let exe = if installed.exists() {
+        installed
+    } else {
+        std::env::current_exe().unwrap_or(installed)
+    };
     set_autostart_for(&exe, enabled);
 }
 
@@ -168,6 +173,11 @@ pub fn register() {
     if !exe.exists() {
         return;
     }
+    // Earlier versions registered the downloaded file to start with Windows.
+    // Point it at the installed copy.
+    if autostart_enabled() {
+        set_autostart_for(&exe, true);
+    }
     let exe_text = exe.display().to_string();
     set_reg_string(UNINSTALL_KEY, "DisplayName", "one thing");
     set_reg_string(UNINSTALL_KEY, "DisplayVersion", env!("CARGO_PKG_VERSION"));
@@ -204,8 +214,9 @@ pub fn register() {
 const UNINSTALL_ASK: &str = "Remove one thing from this PC?\n\n\
 Its settings, including your list of music apps, will be deleted.";
 
-const UNINSTALL_CABLE_ASK: &str = "Also remove VB-Cable, the virtual audio device one thing uses?\n\n\
-Choose No if you use VB-Cable for anything else, or if you plan to install one thing again.";
+const UNINSTALL_CABLE_ASK: &str = "Also remove VB-Cable, the audio driver one thing installed?\n\n\
+Choose No if anything else on this PC uses VB-Cable, or if you plan to install one thing again.\n\n\
+Removing it needs administrator permission and a restart of Windows.";
 
 /// `one-thing.exe --uninstall`: remove everything this program put on the
 /// PC. With `--quiet` nothing is asked; add `--remove-cable` to take
@@ -215,6 +226,13 @@ pub fn uninstall(args: &[String]) {
     if !quiet && !crate::win::ask_box(UNINSTALL_ASK) {
         return;
     }
+    // The normal log is about to be deleted; keep a record elsewhere.
+    crate::win::log::init(&std::env::temp_dir().join("one-thing-uninstall.log"));
+    logln!("uninstalling one thing {}", env!("CARGO_PKG_VERSION"));
+    // Only offer to remove a cable this program installed.
+    let we_installed_cable = crate::config::Config::load(&data_dir().join("config.json"))
+        .map(|c| c.installed_cable)
+        .unwrap_or(false);
     let _ = wasapi::initialize_mta();
     let cable_present = matches!(
         crate::win::audio::find_device("CABLE Input", wasapi::Direction::Render),
@@ -223,7 +241,7 @@ pub fn uninstall(args: &[String]) {
     let remove_cable = if quiet {
         args.iter().any(|a| a == "--remove-cable")
     } else {
-        cable_present && crate::win::ask_box(UNINSTALL_CABLE_ASK)
+        cable_present && we_installed_cable && crate::win::ask_box(UNINSTALL_CABLE_ASK)
     };
 
     // Stop the copy in the tray and give it a moment to go.
@@ -265,8 +283,9 @@ pub fn uninstall(args: &[String]) {
         crate::win::info_box(&format!(
             "one thing has been removed.{cable_note}\n\n\
              In Streamlabs, turn the VOD track back ON for Desktop Audio, and delete the \
-             \"CABLE Output\" source. Otherwise your VODs will have no desktop sound.\n\n\
-             To install it again, just run the downloaded one-thing.exe."
+             \"VOD audio (no music)\" source. Otherwise your VODs will have no game or desktop sound.\n\n\
+             If MixItUp uses the song command, remove that too.\n\n\
+             To install one thing again, just run the downloaded one-thing.exe."
         ));
     }
 }

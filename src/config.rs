@@ -22,6 +22,9 @@ pub struct Config {
     /// Proper names of apps seen so far (`chrome.exe` -> `Google Chrome`),
     /// so a ticked app still reads well when it is not running.
     pub labels: BTreeMap<String, String>,
+    /// True once this program has installed VB-Cable itself, so uninstall
+    /// only offers to remove a cable that it put there.
+    pub installed_cable: bool,
 }
 
 impl Default for Config {
@@ -42,6 +45,7 @@ impl Default for Config {
             asked_cable: false,
             only_default_device: false,
             labels: BTreeMap::new(),
+            installed_cable: false,
         }
     }
 }

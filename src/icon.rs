@@ -1,4 +1,5 @@
-//! Draws the tray icon: a coloured disc with a white "1", with smooth edges.
+//! Draws the tray icon with smooth edges: a green disc with a white "1" when
+//! all is well, a red disc with a white "!" when something needs attention.
 
 pub const SIZE: usize = 32;
 /// Each pixel is sampled this many times across and down to smooth edges.
@@ -18,6 +19,12 @@ fn in_one(x: f32, y: f32) -> bool {
     stem || flag || foot
 }
 
+fn in_bang(x: f32, y: f32) -> bool {
+    let stem = (14.2..=17.8).contains(&x) && (7.0..=18.5).contains(&y);
+    let (dx, dy) = (x - 16.0, y - 22.6);
+    stem || dx * dx + dy * dy <= 2.1 * 2.1
+}
+
 /// The icon as RGBA bytes, green when all is well and red otherwise.
 pub fn rgba(ok: bool) -> Vec<u8> {
     let background: [f32; 3] = if ok { [34.0, 176.0, 90.0] } else { [214.0, 69.0, 61.0] };
@@ -32,7 +39,7 @@ pub fn rgba(ok: bool) -> Vec<u8> {
                     let y = py as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
                     if in_disc(x, y) {
                         disc += 1.0;
-                        if in_one(x, y) {
+                        if (ok && in_one(x, y)) || (!ok && in_bang(x, y)) {
                             one += 1.0;
                         }
                     }
@@ -64,7 +71,10 @@ mod tests {
         assert_eq!(at(0, 0)[3], 0, "corners are transparent");
         assert_eq!(at(16, 16), &[255, 255, 255, 255], "the stem is white");
         assert_eq!(at(6, 16), &[34, 176, 90, 255], "the disc is green");
-        assert_eq!(&rgba(false)[(16 * SIZE + 6) * 4..][..3], &[214, 69, 61], "or red");
+        let bad = rgba(false);
+        assert_eq!(&bad[(16 * SIZE + 6) * 4..][..3], &[214, 69, 61], "or red");
+        assert_eq!(&bad[(12 * SIZE + 16) * 4..][..3], &[255, 255, 255], "with a white !");
+        assert_eq!(&bad[(19 * SIZE + 16) * 4..][..3], &[214, 69, 61], "gap above the dot");
         let edge = at(1, 10)[3];
         assert!(edge > 0 && edge < 255, "edges are partly transparent, got {edge}");
     }

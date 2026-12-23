@@ -48,6 +48,9 @@ pub struct Status {
     /// Windows' default output device is the cable, so every app, music
     /// included, is playing straight into the VOD source.
     pub cable_is_default: bool,
+    /// Windows' default microphone is the cable, so calls and "default mic"
+    /// sources would carry desktop audio in place of her voice.
+    pub cable_is_default_mic: bool,
     /// Capturing is off until the user confirms the music list.
     pub paused: bool,
     /// Apps with audio right now.
@@ -69,7 +72,12 @@ pub struct Status {
 impl Status {
     /// Everything is working and nothing is bypassing the mix.
     pub fn healthy(&self) -> bool {
-        self.output == Output::Ok && !self.cable_is_default && !self.paused && self.on_cable.is_empty()
+        self.output == Output::Ok
+            && !self.cable_is_default
+            && !self.cable_is_default_mic
+            && !self.paused
+            && self.on_cable.is_empty()
+            && self.failed.is_empty()
     }
 }
 
@@ -136,6 +144,11 @@ fn name_matches(name: &str, prefix: &str) -> bool {
     name.to_lowercase().starts_with(&prefix.to_lowercase())
 }
 
+/// Any of VB-Cable's devices ("CABLE Input", "CABLE In 16ch", "CABLE Output").
+fn is_any_cable(name: &str, prefix: &str) -> bool {
+    name_matches(name, prefix) || name.to_lowercase().contains("vb-audio virtual cable")
+}
+
 /// Ask Windows to schedule this thread as real-time audio, so a busy game or
 /// encoder does not make it late.
 pub fn pro_audio_priority() {
@@ -181,6 +194,7 @@ pub struct Sessions {
     /// audio is already there), but a music app doing this is a problem.
     pub cable_pids: Vec<u32>,
     pub cable_is_default: bool,
+    pub cable_is_default_mic: bool,
 }
 
 pub fn sessions(cable_prefix: &str, only_default: bool) -> Res<Sessions> {
@@ -191,7 +205,12 @@ pub fn sessions(cable_prefix: &str, only_default: bool) -> Res<Sessions> {
         cable_is_default: default
             .as_ref()
             .and_then(|d| d.get_friendlyname().ok())
-            .is_some_and(|n| name_matches(&n, cable_prefix)),
+            .is_some_and(|n| is_any_cable(&n, cable_prefix)),
+        cable_is_default_mic: enumerator
+            .get_default_device(Direction::Capture)
+            .ok()
+            .and_then(|d| d.get_friendlyname().ok())
+            .is_some_and(|n| is_any_cable(&n, cable_prefix)),
         ..Default::default()
     };
     let mut pids = HashSet::new();
@@ -431,6 +450,7 @@ fn manage(shared: &Arc<Shared>) {
                 .collect();
             status.paused = paused;
             status.cable_is_default = found.cable_is_default;
+            status.cable_is_default_mic = found.cable_is_default_mic;
             status.apps = plan.apps;
             status.skipped = plan.skipped;
             status.under_music = plan.under_music;

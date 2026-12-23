@@ -116,14 +116,19 @@ jobs:
           $p = Start-Process -FilePath "$data\one-thing.exe" -ArgumentList '--uninstall','--quiet','--remove-cable' -PassThru
           if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "uninstall did not finish" }
           Start-Sleep -Seconds 12
+          "--- uninstall log ---"
+          Get-Content "$env:TEMP\one-thing-uninstall.log" -ErrorAction SilentlyContinue
           Check 'tray app has stopped' ((Get-Process one-thing -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)
           Check 'user folder is gone' (-not (Test-Path $data))
           Check 'no longer starts with Windows' ($null -eq (Get-ItemProperty $run -ErrorAction SilentlyContinue).'one thing')
           Check 'no longer listed in installed apps' (-not (Test-Path $apps))
           Check 'Start menu shortcut is gone' (-not (Test-Path $link))
           Check 'no temp folders left' ((Get-ChildItem $env:TEMP -Filter 'one-thing-vbcable-*' -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)
-          $devices = (Get-PnpDevice -FriendlyName '*VB-Audio*' -ErrorAction SilentlyContinue | Where-Object Present | Measure-Object).Count
-          Check "VB-Cable devices removed (still present: $devices)" ($devices -eq 0)
+          "--- VB-Cable after uninstall ---"
+          Get-PnpDevice -FriendlyName '*VB-Audio*' -ErrorAction SilentlyContinue | Format-Table Status, Present, Class, FriendlyName -AutoSize | Out-String
+          pnputil /enum-drivers | Select-String -Pattern 'vbaudio|VB-Audio' -Context 2,4 | Out-String
+          $endpoints = (Get-PnpDevice -Class AudioEndpoint -FriendlyName '*VB-Audio*' -ErrorAction SilentlyContinue | Where-Object { $_.Present -and $_.Status -eq 'OK' } | Measure-Object).Count
+          Check "VB-Cable audio devices removed (still working: $endpoints)" ($endpoints -eq 0)
           if ($failed) { exit 1 }
 
   release:

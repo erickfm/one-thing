@@ -22,11 +22,16 @@ fn is_music_app(app: &str, music: &BTreeSet<String>) -> bool {
     })
 }
 
-/// The track to report: something that is playing, preferring the apps
-/// ticked as music.
+/// The track to report. Once music apps are ticked, only they count, so a
+/// video playing in another app is never announced as the song. With nothing
+/// ticked, anything that is playing will do.
 pub fn pick<'a>(tracks: &'a [Track], music: &BTreeSet<String>) -> Option<&'a Track> {
-    let playing = || tracks.iter().filter(|t| t.playing && !t.title.trim().is_empty());
-    playing().find(|t| is_music_app(&t.app, music)).or_else(|| playing().next())
+    let mut playing = tracks.iter().filter(|t| t.playing && !t.title.trim().is_empty());
+    if music.is_empty() {
+        playing.next()
+    } else {
+        playing.find(|t| is_music_app(&t.app, music))
+    }
 }
 
 /// Same wording as the old getSpotifySong.js script.
@@ -61,12 +66,18 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_anything_playing() {
+    fn other_apps_are_not_reported_once_music_apps_are_ticked() {
         let tracks = [
             track("Paused song", "Artist", "Spotify.exe", false),
             track("Video", "Channel", "Chrome", true),
         ];
-        assert_eq!(line(pick(&tracks, &music(&["spotify.exe"]))), "Now playing: Video by Channel");
+        assert_eq!(line(pick(&tracks, &music(&["spotify.exe"]))), NOTHING);
+    }
+
+    #[test]
+    fn anything_playing_is_reported_when_nothing_is_ticked() {
+        let tracks = [track("Video", "Channel", "Chrome", true)];
+        assert_eq!(line(pick(&tracks, &music(&[]))), "Now playing: Video by Channel");
     }
 
     #[test]
