@@ -3,41 +3,74 @@
 //! shipped inside this program.
 
 use crate::logln;
-use crate::packurl::{latest_pack_url, CABLE_PAGE, FALLBACK_PACK};
+use crate::packurl::{latest_pack_url, signature_is_vb_audio, CABLE_PAGE, FALLBACK_PACK};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::core::{HRESULT, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::{
-    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn system_tool(name: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    PathBuf::from(root).join("System32").join(name)
+pub enum InstallError {
+    /// The user said no to the administrator prompt.
+    Cancelled,
+    Failed(String),
 }
 
-fn run_hidden(tool: &str, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(system_tool(tool))
+impl From<String> for InstallError {
+    fn from(s: String) -> Self {
+        InstallError::Failed(s)
+    }
+}
+
+fn system_tool(relative: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(root).join("System32").join(relative)
+}
+
+fn run_hidden(tool: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(system_tool(tool))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
+        .output()
         .map_err(|e| format!("could not run {tool}: {e}"))?;
-    if status.success() {
-        Ok(())
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
-        Err(format!("{tool} failed ({status})"))
+        Err(format!("{tool} failed ({})", output.status))
     }
 }
 
 fn download(url: &str, to: &Path) -> Result<(), String> {
     let to = to.to_string_lossy();
-    run_hidden("curl.exe", &["-sSL", "--fail", "-A", "Mozilla/5.0", "-o", &to, url])
+    run_hidden("curl.exe", &["-sSL", "--fail", "-A", "Mozilla/5.0", "-o", &to, url]).map(|_| ())
+}
+
+/// Refuse to run anything as administrator that is not signed by VB-Audio.
+fn verify_signature(exe: &Path) -> Result<(), String> {
+    let path = exe.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{path}'; \
+         Write-Output ($s.Status.ToString() + '|' + $s.SignerCertificate.Subject)"
+    );
+    let report = run_hidden(
+        "WindowsPowerShell\\v1.0\\powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+    )?;
+    logln!("VB-Cable installer signature: {report}");
+    if signature_is_vb_audio(&report) {
+        Ok(())
+    } else {
+        Err(format!("the downloaded installer is not signed by VB-Audio ({report})"))
+    }
 }
 
 /// Open a file or web page with whatever Windows uses for it.
@@ -54,15 +87,16 @@ pub fn open(target: &str) {
     }
 }
 
-/// Run a program as administrator and wait for it to finish.
-fn run_elevated(exe: &Path, params: &str, dir: &Path) -> Result<(), String> {
+/// Run a program as administrator and wait for it to finish. Returns its
+/// exit code.
+fn run_elevated(exe: &Path, params: &str, dir: &Path) -> Result<u32, InstallError> {
     let verb = HSTRING::from("runas");
     let file = HSTRING::from(exe.as_os_str());
     let params = HSTRING::from(params);
     let dir = HSTRING::from(dir.as_os_str());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
@@ -71,20 +105,33 @@ fn run_elevated(exe: &Path, params: &str, dir: &Path) -> Result<(), String> {
         ..Default::default()
     };
     unsafe {
-        ShellExecuteExW(&mut info).map_err(|e| format!("could not start the installer: {e}"))?;
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Err(InstallError::Cancelled);
+            }
+            return Err(InstallError::Failed(format!("could not start the installer: {e}")));
+        }
+        let mut code = 0u32;
         if !info.hProcess.is_invalid() {
             WaitForSingleObject(info.hProcess, INFINITE);
+            let _ = GetExitCodeProcess(info.hProcess, &mut code);
             let _ = CloseHandle(info.hProcess);
         }
+        Ok(code)
     }
-    Ok(())
 }
 
-/// Download VB-Cable from VB-Audio and run its installer. Windows will ask
-/// for administrator approval and to trust the driver.
-pub fn install() -> Result<(), String> {
-    let dir = std::env::temp_dir().join("one-thing-vbcable");
-    let _ = std::fs::remove_dir_all(&dir);
+/// Download VB-Cable from VB-Audio, check its signature, and run its
+/// installer. Windows will ask for administrator approval and to trust the
+/// driver.
+pub fn install() -> Result<(), InstallError> {
+    unsafe {
+        // The shell wants a single-threaded apartment on the calling thread.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    // An unpredictable folder name, so nothing can be waiting to swap files.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("one-thing-vbcable-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create a temp folder: {e}"))?;
 
     let page = dir.join("page.html");
@@ -101,10 +148,11 @@ pub fn install() -> Result<(), String> {
 
     let setup = dir.join("VBCABLE_Setup_x64.exe");
     if !setup.exists() {
-        return Err("the VB-Cable download did not contain VBCABLE_Setup_x64.exe".into());
+        return Err("the VB-Cable download did not contain VBCABLE_Setup_x64.exe".to_string().into());
     }
+    verify_signature(&setup)?;
     // -i installs, -h hides the installer's own window.
-    run_elevated(&setup, "-i -h", &dir)?;
-    logln!("VB-Cable installer finished");
+    let code = run_elevated(&setup, "-i -h", &dir)?;
+    logln!("VB-Cable installer finished with exit code {code}");
     Ok(())
 }

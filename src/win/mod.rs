@@ -7,6 +7,7 @@ mod diag;
 mod install;
 pub mod log;
 mod procs;
+mod selftest;
 mod song;
 
 use windows::core::HSTRING;
@@ -23,6 +24,21 @@ pub fn run() {
         let out = args.get(i + 1).cloned().unwrap_or_else(|| "one-thing-diagnose.txt".into());
         song::attach_console();
         diag::run(&out);
+        return;
+    }
+    // Used by the automated end-to-end test.
+    let number = |i: usize, default: f32| args.get(i).and_then(|a| a.parse().ok()).unwrap_or(default);
+    if let Some(i) = args.iter().position(|a| a == "--selftest") {
+        song::attach_console();
+        selftest::run(args.get(i + 1).map(String::as_str).unwrap_or("one-thing-selftest.txt"));
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--tone") {
+        let _ = selftest::play_tone(number(i + 1, 5.0), number(i + 2, 440.0));
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--tone-orphan") {
+        selftest::spawn_orphan_tone(number(i + 1, 5.0), number(i + 2, 440.0));
         return;
     }
     if args.iter().any(|a| a == "--song") {

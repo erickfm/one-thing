@@ -3,33 +3,69 @@
 use crate::config::Config;
 use crate::logln;
 use crate::mixer::{Mixer, StreamBuf, CHANNELS, SAMPLE_RATE};
-use crate::plan;
+use crate::plan::{self, History};
+use crate::util::lock;
 use crate::win::procs;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wasapi::{
     initialize_mta, AudioClient, Device, DeviceEnumerator, Direction, SampleType, SessionState,
     StreamMode, WaveFormat,
 };
+use windows::core::w;
+use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// How often the set of captured apps is re-checked. This bounds how long a
+/// music app started by an already-captured app can be heard in the mix.
+const POLL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Output {
+    /// Not connected yet.
+    #[default]
+    Starting,
+    /// The mix is playing into the cable.
+    Ok,
+    /// No playback device with the configured name exists.
+    Missing,
+    /// The device exists but playing into it failed.
+    Error,
+}
 
 /// What the tray menu shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
-    /// The mix is playing into the cable.
-    pub cable_ok: bool,
+    pub output: Output,
+    /// Windows' default output device is the cable, so every app, music
+    /// included, is playing straight into the VOD source.
+    pub cable_is_default: bool,
+    /// Capturing is off until the user confirms the music list.
+    pub paused: bool,
     /// Apps with audio right now.
     pub apps: BTreeSet<String>,
     /// Apps being sent to the mix.
     pub captured: BTreeSet<String>,
     /// Apps left out because they launched a music app.
     pub skipped: BTreeSet<String>,
+    /// Apps left out because a music app started them.
+    pub under_music: BTreeSet<String>,
     /// Apps Windows refused to let us capture.
     pub failed: BTreeSet<String>,
+    /// Music apps playing straight into the cable, bypassing this program.
+    pub on_cable: BTreeSet<String>,
+}
+
+impl Status {
+    /// Everything is working and nothing is bypassing the mix.
+    pub fn healthy(&self) -> bool {
+        self.output == Output::Ok && !self.cable_is_default && !self.paused && self.on_cable.is_empty()
+    }
 }
 
 pub struct Shared {
@@ -38,9 +74,27 @@ pub struct Shared {
     pub status: Mutex<Status>,
     pub mixer: Mixer,
     pub quit: AtomicBool,
+    /// Capture nothing. Set when the settings file could not be read.
+    pub paused: AtomicBool,
+    /// Bumped when the manager restarts, to retire its old capture threads.
+    pub generation: AtomicU64,
 }
 
-fn format() -> WaveFormat {
+impl Shared {
+    pub fn new(config: Config, config_path: PathBuf) -> Shared {
+        Shared {
+            config: Mutex::new(config),
+            config_path,
+            status: Mutex::new(Status::default()),
+            mixer: Mixer::new(),
+            quit: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+        }
+    }
+}
+
+pub fn format() -> WaveFormat {
     WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE, CHANNELS, None)
 }
 
@@ -48,20 +102,35 @@ fn name_matches(name: &str, prefix: &str) -> bool {
     name.to_lowercase().starts_with(&prefix.to_lowercase())
 }
 
-/// Names of all active playback devices.
-pub fn output_names() -> Res<Vec<String>> {
+/// Ask Windows to schedule this thread as real-time audio, so a busy game or
+/// encoder does not make it late.
+pub fn pro_audio_priority() {
+    unsafe {
+        let mut task_index = 0u32;
+        if AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index).is_err() {
+            logln!("could not raise audio thread priority");
+        }
+    }
+}
+
+/// Names of all active devices in one direction.
+pub fn device_names(direction: Direction) -> Res<Vec<String>> {
     let enumerator = DeviceEnumerator::new()?;
     let mut names = Vec::new();
-    for device in &enumerator.get_device_collection(Direction::Render)? {
+    for device in &enumerator.get_device_collection(direction)? {
         names.push(device?.get_friendlyname()?);
     }
     Ok(names)
 }
 
-/// The playback device whose name starts with `prefix`.
-pub fn find_output(prefix: &str) -> Res<Option<Device>> {
+pub fn default_output_name() -> Res<String> {
+    Ok(DeviceEnumerator::new()?.get_default_device(Direction::Render)?.get_friendlyname()?)
+}
+
+/// The device whose name starts with `prefix`.
+pub fn find_device(prefix: &str, direction: Direction) -> Res<Option<Device>> {
     let enumerator = DeviceEnumerator::new()?;
-    for device in &enumerator.get_device_collection(Direction::Render)? {
+    for device in &enumerator.get_device_collection(direction)? {
         let device = device?;
         if name_matches(&device.get_friendlyname()?, prefix) {
             return Ok(Some(device));
@@ -70,50 +139,64 @@ pub fn find_output(prefix: &str) -> Res<Option<Device>> {
     Ok(None)
 }
 
-/// Processes with an audio session on any playback device other than the
-/// cable itself. (An app playing straight into the cable is already there.)
-pub fn session_pids(cable_prefix: &str) -> Res<Vec<u32>> {
+#[derive(Default)]
+pub struct Sessions {
+    /// Processes with an audio session on a real playback device.
+    pub pids: Vec<u32>,
+    /// Processes playing straight into the cable. They are not captured (the
+    /// audio is already there), but a music app doing this is a problem.
+    pub cable_pids: Vec<u32>,
+    pub cable_is_default: bool,
+}
+
+pub fn sessions(cable_prefix: &str, only_default: bool) -> Res<Sessions> {
     let enumerator = DeviceEnumerator::new()?;
+    let default = enumerator.get_default_device(Direction::Render).ok();
+    let default_id = default.as_ref().and_then(|d| d.get_id().ok());
+    let mut out = Sessions {
+        cable_is_default: default
+            .as_ref()
+            .and_then(|d| d.get_friendlyname().ok())
+            .is_some_and(|n| name_matches(&n, cable_prefix)),
+        ..Default::default()
+    };
     let mut pids = HashSet::new();
+    let mut cable_pids = HashSet::new();
     for device in &enumerator.get_device_collection(Direction::Render)? {
         let Ok(device) = device else { continue };
-        if device.get_friendlyname().map(|n| name_matches(&n, cable_prefix)).unwrap_or(false) {
+        let is_cable =
+            device.get_friendlyname().map(|n| name_matches(&n, cable_prefix)).unwrap_or(false);
+        if !is_cable && only_default && device.get_id().ok() != default_id {
             continue;
         }
         let Ok(manager) = device.get_iaudiosessionmanager() else { continue };
-        let Ok(sessions) = manager.get_audiosessionenumerator() else { continue };
-        for control in &sessions {
+        let Ok(list) = manager.get_audiosessionenumerator() else { continue };
+        for control in &list {
             let Ok(control) = control else { continue };
             if matches!(control.get_state(), Ok(SessionState::Expired)) {
                 continue;
             }
             if let Ok(pid) = control.get_process_id() {
                 if pid != 0 {
-                    pids.insert(pid);
+                    if is_cable { &mut cable_pids } else { &mut pids }.insert(pid);
                 }
             }
         }
     }
-    Ok(pids.into_iter().collect())
+    out.pids = pids.into_iter().collect();
+    out.cable_pids = cable_pids.into_iter().collect();
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- capture --
 
-struct Capture {
-    name: String,
-    stop: Arc<AtomicBool>,
-    done: Arc<AtomicBool>,
-    buf: Arc<StreamBuf>,
-    started: Instant,
-}
-
-/// Capture one process tree until told to stop. Returns frames captured.
-pub fn capture_loop(pid: u32, buf: &StreamBuf, stop: &AtomicBool) -> Res<u64> {
-    let _ = initialize_mta();
-    let fmt = format();
-    let mut client = AudioClient::new_application_loopback_client(pid, true)?;
-    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
-    client.initialize_client(&fmt, Direction::Capture, mode, None)?;
+/// Read from a started, event-driven capture client until told to stop,
+/// handing each batch of interleaved stereo samples to `sink`.
+pub fn pump_capture(
+    client: &AudioClient,
+    sink: &mut dyn FnMut(&[f32]),
+    should_stop: &dyn Fn() -> bool,
+) -> Res<u64> {
     let event = client.set_get_eventhandle()?;
     let capture = client.get_audiocaptureclient()?;
     client.start_stream()?;
@@ -121,8 +204,8 @@ pub fn capture_loop(pid: u32, buf: &StreamBuf, stop: &AtomicBool) -> Res<u64> {
     let mut bytes: VecDeque<u8> = VecDeque::new();
     let mut samples: Vec<f32> = Vec::new();
     let mut frames = 0u64;
-    while !stop.load(Ordering::Relaxed) {
-        // A timeout just means the app is silent; keep waiting.
+    while !should_stop() {
+        // A timeout just means nothing is playing; keep waiting.
         if event.wait_for_event(200).is_err() {
             continue;
         }
@@ -134,15 +217,36 @@ pub fn capture_loop(pid: u32, buf: &StreamBuf, stop: &AtomicBool) -> Res<u64> {
         }
         samples.clear();
         let data = bytes.make_contiguous();
-        samples.extend(
-            data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-        );
+        samples
+            .extend(data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
         bytes.clear();
         frames += (samples.len() / CHANNELS) as u64;
-        buf.push(&samples);
+        sink(&samples);
     }
     let _ = client.stop_stream();
     Ok(frames)
+}
+
+/// Capture one process and everything it started, until told to stop.
+/// Returns frames captured.
+pub fn capture_loop(
+    pid: u32,
+    sink: &mut dyn FnMut(&[f32]),
+    should_stop: &dyn Fn() -> bool,
+) -> Res<u64> {
+    let _ = initialize_mta();
+    let mut client = AudioClient::new_application_loopback_client(pid, true)?;
+    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
+    client.initialize_client(&format(), Direction::Capture, mode, None)?;
+    pump_capture(&client, sink, should_stop)
+}
+
+struct Capture {
+    name: String,
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    buf: Arc<StreamBuf>,
+    started: Instant,
 }
 
 fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>) -> Capture {
@@ -156,48 +260,78 @@ fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>) -> Capture {
         buf: buf.clone(),
         started: Instant::now(),
     };
+    let shared = shared.clone();
+    let generation = shared.generation.load(Ordering::Relaxed);
     std::thread::spawn(move || {
         logln!("capture start: {name} (pid {pid})");
-        match capture_loop(pid, &buf, &stop) {
-            Ok(frames) => logln!("capture stop: {name} (pid {pid}), {frames} frames"),
-            Err(e) => logln!("capture error: {name} (pid {pid}): {e}"),
+        pro_audio_priority();
+        let should_stop = || {
+            stop.load(Ordering::Relaxed)
+                || shared.quit.load(Ordering::Relaxed)
+                || shared.generation.load(Ordering::Relaxed) != generation
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            capture_loop(pid, &mut |samples| buf.push(samples), &should_stop)
+                .map_err(|e| e.to_string())
+        }));
+        match result {
+            Ok(Ok(frames)) => {
+                logln!("capture stop: {name} (pid {pid}), {frames} frames, {:?}", buf.stats())
+            }
+            Ok(Err(e)) => logln!("capture error: {name} (pid {pid}): {e}"),
+            Err(_) => logln!("capture crashed: {name} (pid {pid})"),
         }
+        shared.mixer.remove(&buf);
         done.store(true, Ordering::Relaxed);
     });
     capture
 }
 
-/// Keeps the set of captures matching the plan. Runs until quit.
-pub fn manager_loop(shared: Arc<Shared>) {
-    let _ = initialize_mta();
+/// Keeps the set of captures matching the plan, until quit.
+fn manage(shared: &Arc<Shared>) {
     let self_pid = std::process::id();
+    let mut history = History::default();
     // Keyed by (pid, creation time) so a reused pid counts as a new process.
     let mut captures: HashMap<(u32, u64), Capture> = HashMap::new();
     let mut retry_at: HashMap<(u32, u64), Instant> = HashMap::new();
 
     while !shared.quit.load(Ordering::Relaxed) {
-        let (music, ignore, prefix) = {
-            let c = shared.config.lock().unwrap();
+        let (music, ignore, prefix, only_default) = {
+            let c = lock(&shared.config);
             (
                 c.music.iter().cloned().collect::<HashSet<_>>(),
                 c.ignore.iter().cloned().collect::<HashSet<_>>(),
                 c.output_device.clone(),
+                c.only_default_device,
             )
         };
-        let procs = procs::snapshot();
-        let sessions = match session_pids(&prefix) {
+        let paused = shared.paused.load(Ordering::Relaxed);
+        let procs = history.merge(procs::snapshot());
+        let found = match sessions(&prefix, only_default) {
             Ok(s) => s,
             Err(e) => {
                 logln!("could not list audio sessions: {e}");
-                Vec::new()
+                Sessions::default()
             }
         };
-        let plan = plan::plan(&procs, &sessions, &music, &ignore, self_pid);
+        let mut plan = plan::plan(&procs, &found.pids, &music, &ignore, self_pid);
+        if paused {
+            plan.capture.clear();
+        }
         let wanted: HashMap<(u32, u64), String> = plan
             .capture
             .iter()
             .filter_map(|pid| procs.get(pid).map(|p| ((p.pid, p.created), p.name.clone())))
             .collect();
+
+        // Music apps that are playing into the cable directly.
+        let mut on_cable = BTreeSet::new();
+        for pid in &found.cable_pids {
+            let chain = std::iter::once(*pid).chain(plan::ancestors(&procs, *pid));
+            if let Some(name) = chain.filter_map(|p| procs.get(&p)).map(|p| &p.name).find(|n| music.contains(*n)) {
+                on_cable.insert(name.clone());
+            }
+        }
 
         // Stop what is no longer wanted. Taking the stream out of the mixer
         // first silences it at once; the thread then winds down by itself.
@@ -225,48 +359,71 @@ pub fn manager_loop(shared: Arc<Shared>) {
             if retry_at.get(key).is_some_and(|t| Instant::now() < *t) {
                 continue;
             }
-            captures.insert(*key, spawn_capture(key.0, name.clone(), &shared));
+            retry_at.remove(key);
+            captures.insert(*key, spawn_capture(key.0, name.clone(), shared));
         }
 
         {
-            let mut status = shared.status.lock().unwrap();
+            let mut status = lock(&shared.status);
+            status.paused = paused;
+            status.cable_is_default = found.cable_is_default;
             status.apps = plan.apps;
             status.skipped = plan.skipped;
+            status.under_music = plan.under_music;
+            status.on_cable = on_cable;
             status.captured = captures.values().map(|c| c.name.clone()).collect();
+            // Only apps that are waiting to be retried, not ones recovered.
             status.failed = retry_at.keys().filter_map(|k| wanted.get(k).cloned()).collect();
         }
 
         // The tray thread unparks us when the music list changes.
-        std::thread::park_timeout(Duration::from_secs(1));
+        std::thread::park_timeout(POLL);
+    }
+}
+
+/// Runs [`manage`], restarting it if it ever crashes.
+pub fn manager_loop(shared: Arc<Shared>) {
+    let _ = initialize_mta();
+    while !shared.quit.load(Ordering::Relaxed) {
+        if catch_unwind(AssertUnwindSafe(|| manage(&shared))).is_err() {
+            logln!("capture manager crashed; restarting");
+            // Retire every capture the dead manager owned.
+            shared.generation.fetch_add(1, Ordering::Relaxed);
+            shared.mixer.clear();
+            lock(&shared.status).captured.clear();
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 }
 
 // ----------------------------------------------------------------- render --
 
-fn render_once(shared: &Shared) -> Res<()> {
-    let prefix = shared.config.lock().unwrap().output_device.clone();
-    let device = find_output(&prefix)?.ok_or_else(|| format!("no playback device named '{prefix}…'"))?;
-    let fmt = format();
+/// Play `mixer` into `device` until told to stop or the device fails.
+pub fn render_to(
+    device: &Device,
+    mixer: &Mixer,
+    should_stop: &dyn Fn() -> bool,
+    on_started: &dyn Fn(),
+) -> Res<()> {
     let mut client = device.get_iaudioclient()?;
-    // 20 ms of buffer: enough to ride out scheduling hiccups.
+    // 20 ms of device buffer: enough to ride out scheduling hiccups.
     let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 200_000 };
-    client.initialize_client(&fmt, Direction::Render, mode, None)?;
+    client.initialize_client(&format(), Direction::Render, mode, None)?;
     let event = client.set_get_eventhandle()?;
     let render = client.get_audiorenderclient()?;
     client.start_stream()?;
-    logln!("playing the mix into '{}'", device.get_friendlyname().unwrap_or_default());
-    shared.status.lock().unwrap().cable_ok = true;
+    on_started();
 
     let mut samples: Vec<f32> = Vec::new();
     let mut bytes: Vec<u8> = Vec::new();
-    while !shared.quit.load(Ordering::Relaxed) {
+    while !should_stop() {
         event.wait_for_event(2000)?;
         let frames = client.get_available_space_in_frames()? as usize;
         if frames == 0 {
             continue;
         }
         samples.resize(frames * CHANNELS, 0.0);
-        shared.mixer.mix(&mut samples);
+        mixer.mix(&mut samples);
         bytes.clear();
         bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
         render.write_to_device(&bytes, None)?;
@@ -275,21 +432,42 @@ fn render_once(shared: &Shared) -> Res<()> {
     Ok(())
 }
 
+fn render_once(shared: &Shared) -> Result<(), (Output, String)> {
+    let prefix = lock(&shared.config).output_device.clone();
+    let device = find_device(&prefix, Direction::Render)
+        .map_err(|e| (Output::Error, e.to_string()))?
+        .ok_or_else(|| (Output::Missing, format!("no playback device named '{prefix}…'")))?;
+    let name = device.get_friendlyname().unwrap_or_default();
+    render_to(
+        &device,
+        &shared.mixer,
+        &|| shared.quit.load(Ordering::Relaxed),
+        &|| {
+            logln!("playing the mix into '{name}'");
+            lock(&shared.status).output = Output::Ok;
+        },
+    )
+    .map_err(|e| (Output::Error, e.to_string()))
+}
+
 /// Plays the mix into the cable, reconnecting whenever the device goes away.
 pub fn render_loop(shared: Arc<Shared>) {
     let _ = initialize_mta();
+    pro_audio_priority();
     let mut last_error = String::new();
     while !shared.quit.load(Ordering::Relaxed) {
-        if let Err(e) = render_once(&shared) {
-            shared.status.lock().unwrap().cable_ok = false;
-            let e = e.to_string();
-            if e != last_error {
-                logln!("output unavailable: {e}");
-                last_error = e;
+        let result = catch_unwind(AssertUnwindSafe(|| render_once(&shared)))
+            .unwrap_or_else(|_| Err((Output::Error, "the output thread crashed".to_string())));
+        match result {
+            Ok(()) => last_error.clear(),
+            Err((state, e)) => {
+                lock(&shared.status).output = state;
+                if e != last_error {
+                    logln!("output unavailable: {e}");
+                    last_error = e;
+                }
+                std::thread::sleep(Duration::from_secs(2));
             }
-            std::thread::sleep(Duration::from_secs(2));
-        } else {
-            last_error.clear();
         }
     }
 }

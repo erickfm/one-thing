@@ -2,10 +2,12 @@
 //! and browsers (YouTube Music) all report to.
 
 use crate::config::{data_dir, Config};
-use crate::song::{line, pick, Track};
+use crate::logln;
+use crate::song::{line, pick, Track, NOTHING};
+use crate::util::{lock, write_atomic};
 use crate::win::audio::Shared;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
@@ -15,7 +17,11 @@ use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
 
-pub fn tracks() -> windows::core::Result<Vec<Track>> {
+/// A media app that never answers must not hang MixItUp or the tray app.
+const TIMEOUT: Duration = Duration::from_secs(3);
+static LOOKUP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn tracks_blocking() -> windows::core::Result<Vec<Track>> {
     let manager = SessionManager::RequestAsync()?.join()?;
     let sessions = manager.GetSessions()?;
     let mut out = Vec::new();
@@ -41,11 +47,20 @@ pub fn tracks() -> windows::core::Result<Vec<Track>> {
     Ok(out)
 }
 
-fn current_line(config: &Config) -> String {
-    match tracks() {
-        Ok(tracks) => line(pick(&tracks, &config.music)),
-        Err(e) => format!("Error fetching current track: {e}"),
+/// Everything Windows' media controls know about, or an error message.
+/// Gives up after a few seconds.
+pub fn tracks() -> Result<Vec<Track>, String> {
+    if LOOKUP_RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("the previous lookup has not finished".to_string());
     }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = wasapi::initialize_mta();
+        let result = tracks_blocking().map_err(|e| e.to_string());
+        LOOKUP_RUNNING.store(false, Ordering::SeqCst);
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(TIMEOUT).unwrap_or_else(|_| Err("Windows did not answer in time".to_string()))
 }
 
 /// If we were started from a terminal with no redirection, attach to it so
@@ -60,24 +75,45 @@ pub fn attach_console() {
     }
 }
 
-/// `one-thing.exe --song`: print the current song and exit.
+/// `one-thing.exe --song`: print the current song and exit. Problems go to
+/// the error stream, so the normal output is always one clean line.
 pub fn print_song() {
-    let _ = wasapi::initialize_mta();
     attach_console();
-    let config = Config::load(&data_dir().join("config.json"));
-    println!("{}", current_line(&config));
+    let music = Config::load(&data_dir().join("config.json")).map(|c| c.music).unwrap_or_default();
+    match tracks() {
+        Ok(tracks) => println!("{}", line(pick(&tracks, &music))),
+        Err(e) => {
+            eprintln!("Error fetching current track: {e}");
+            println!("{NOTHING}");
+        }
+    }
+    // Do not wait for a lookup thread that may be stuck.
+    std::process::exit(0);
 }
 
 /// Keeps `now-playing.txt` up to date while the tray app runs.
 pub fn song_loop(shared: Arc<Shared>) {
-    let _ = wasapi::initialize_mta();
     let path = data_dir().join("now-playing.txt");
     let mut last = String::new();
+    let mut last_error = String::new();
     while !shared.quit.load(Ordering::Relaxed) {
-        let config = shared.config.lock().unwrap().clone();
-        let now = current_line(&config);
+        let music = lock(&shared.config).music.clone();
+        // An overlay reads this file, so it never gets an error message.
+        let now = match tracks() {
+            Ok(tracks) => {
+                last_error.clear();
+                line(pick(&tracks, &music))
+            }
+            Err(e) => {
+                if e != last_error {
+                    logln!("could not read the current song: {e}");
+                    last_error = e;
+                }
+                NOTHING.to_string()
+            }
+        };
         if now != last {
-            let _ = std::fs::write(&path, &now);
+            let _ = write_atomic(&path, &now);
             last = now;
         }
         std::thread::sleep(Duration::from_secs(2));

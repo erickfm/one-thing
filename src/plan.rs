@@ -14,6 +14,9 @@ pub struct Proc {
     pub name: String,
     /// Creation time; 0 when it could not be read.
     pub created: u64,
+    /// False for a process that has exited but is remembered so that its
+    /// children can still be traced back to whatever started it.
+    pub alive: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -24,6 +27,8 @@ pub struct Plan {
     pub apps: BTreeSet<String>,
     /// Apps left out of the mix because they launched a music app.
     pub skipped: BTreeSet<String>,
+    /// Apps left out of the mix because a music app started them.
+    pub under_music: BTreeSet<String>,
 }
 
 const MAX_DEPTH: usize = 64;
@@ -43,7 +48,7 @@ fn parent<'a>(procs: &'a HashMap<u32, Proc>, pid: u32) -> Option<&'a Proc> {
 }
 
 /// `pid`'s ancestors, nearest first.
-fn ancestors(procs: &HashMap<u32, Proc>, pid: u32) -> Vec<u32> {
+pub fn ancestors(procs: &HashMap<u32, Proc>, pid: u32) -> Vec<u32> {
     let mut chain = Vec::new();
     let mut current = pid;
     while let Some(p) = parent(procs, current) {
@@ -63,13 +68,64 @@ fn app_root(procs: &HashMap<u32, Proc>, pid: u32) -> u32 {
     let Some(me) = procs.get(&pid) else { return pid };
     let mut root = pid;
     for a in ancestors(procs, pid) {
-        if procs[&a].name == me.name {
+        // Only a running process can be captured.
+        if procs[&a].name == me.name && procs[&a].alive {
             root = a;
         } else {
             break;
         }
     }
     root
+}
+
+/// Remembers processes that have exited, for as long as something they
+/// started is still running. Without this, an app started through a
+/// short-lived helper (an updater, say) could not be traced back to whatever
+/// launched the helper.
+#[derive(Default)]
+pub struct History {
+    prev: HashMap<u32, Proc>,
+    dead: HashMap<u32, Proc>,
+}
+
+const MAX_REMEMBERED: usize = 4096;
+
+impl History {
+    /// Take the current list of running processes and return it with the
+    /// remembered dead ones added (marked `alive: false`).
+    pub fn merge(&mut self, live: HashMap<u32, Proc>) -> HashMap<u32, Proc> {
+        for (pid, p) in self.prev.drain() {
+            if !live.contains_key(&pid) {
+                self.dead.insert(pid, Proc { alive: false, ..p });
+            }
+        }
+        // A pid now in use by a running process is no longer the dead one.
+        self.dead.retain(|pid, _| !live.contains_key(pid));
+        // Forget the dead that nothing descends from any more.
+        let is_parent_of = |d: &Proc, x: &Proc| {
+            x.ppid == d.pid && (x.created == 0 || d.created == 0 || d.created <= x.created)
+        };
+        // Repeat until stable so a whole dead branch goes at once.
+        loop {
+            let keep: Vec<u32> = self
+                .dead
+                .values()
+                .filter(|d| live.values().chain(self.dead.values()).any(|x| is_parent_of(d, x)))
+                .map(|d| d.pid)
+                .collect();
+            if keep.len() == self.dead.len() {
+                break;
+            }
+            self.dead.retain(|pid, _| keep.contains(pid));
+        }
+        if self.dead.len() > MAX_REMEMBERED {
+            self.dead.clear();
+        }
+        self.prev = live.clone();
+        let mut table = live;
+        table.extend(self.dead.iter().map(|(pid, p)| (*pid, p.clone())));
+        table
+    }
 }
 
 /// Work out what to capture.
@@ -99,7 +155,7 @@ pub fn plan(
 
     for &pid in session_pids {
         let Some(p) = procs.get(&pid) else { continue };
-        if pid == self_pid {
+        if pid == self_pid || !p.alive {
             continue;
         }
         let chain = ancestors(procs, pid);
@@ -108,7 +164,11 @@ pub fn plan(
             continue;
         }
         out.apps.insert(p.name.clone());
-        if banned(p) || chain.iter().any(|a| banned(&procs[a])) {
+        if banned(p) {
+            continue;
+        }
+        if chain.iter().any(|a| banned(&procs[a])) {
+            out.under_music.insert(p.name.clone());
             continue;
         }
         let root = app_root(procs, pid);
@@ -140,7 +200,7 @@ mod tests {
     fn table(rows: &[(u32, u32, &str)]) -> HashMap<u32, Proc> {
         rows.iter()
             .map(|&(pid, ppid, name)| {
-                (pid, Proc { pid, ppid, name: name.to_string(), created: pid as u64 })
+                (pid, Proc { pid, ppid, name: name.to_string(), created: pid as u64, alive: true })
             })
             .collect()
     }
@@ -266,6 +326,73 @@ mod tests {
         }
         let p = plan(&procs, &[130, 131], &set(&[]), &set(&[]), SELF);
         assert_eq!(p.apps.len(), 2);
+    }
+
+    #[test]
+    fn app_started_by_a_music_app_is_reported() {
+        let procs = table(&[(150, 0, "chrome.exe"), (151, 150, "helper.exe")]);
+        let p = plan(&procs, &[151], &set(&["chrome.exe"]), &set(&[]), SELF);
+        assert!(p.capture.is_empty());
+        assert_eq!(p.under_music, BTreeSet::from(["helper.exe".into()]));
+    }
+
+    #[test]
+    fn remembered_dead_parent_still_links_music_to_its_launcher() {
+        // launcher.exe -> update.exe (exited, remembered) -> tidal.exe
+        let mut procs = table(&[
+            (160, 0, "launcher.exe"),
+            (161, 160, "update.exe"),
+            (162, 161, "tidal.exe"),
+        ]);
+        procs.get_mut(&161).unwrap().alive = false;
+        let p = plan(&procs, &[160, 162], &set(&["tidal.exe"]), &set(&[]), SELF);
+        assert!(p.capture.is_empty(), "launcher's tree contains the music app");
+        assert_eq!(p.skipped, BTreeSet::from(["launcher.exe".into()]));
+    }
+
+    #[test]
+    fn dead_same_named_root_is_never_the_capture_target() {
+        let mut procs = table(&[(170, 0, "chrome.exe"), (171, 170, "chrome.exe")]);
+        procs.get_mut(&170).unwrap().alive = false;
+        let p = plan(&procs, &[171, 170], &set(&[]), &set(&[]), SELF);
+        assert_eq!(p.capture, BTreeSet::from([171]));
+    }
+
+    #[test]
+    fn history_remembers_dead_parents_only_while_needed() {
+        let mut h = History::default();
+        let all = table(&[(1, 0, "launcher.exe"), (2, 1, "update.exe"), (3, 2, "tidal.exe")]);
+        assert_eq!(h.merge(all.clone()).len(), 3);
+
+        // update.exe exits: still remembered, as dead, because tidal lives.
+        let mut live = all.clone();
+        live.remove(&2);
+        let merged = h.merge(live.clone());
+        assert!(!merged[&2].alive);
+        assert_eq!(ancestors(&merged, 3), vec![2, 1]);
+        // ...and stays remembered on later passes.
+        assert!(h.merge(live.clone()).contains_key(&2));
+
+        // tidal exits too: nothing descends from update.exe, so forget it.
+        live.remove(&3);
+        let merged = h.merge(live.clone());
+        assert!(!merged.contains_key(&2));
+        assert!(!h.merge(live).contains_key(&3));
+    }
+
+    #[test]
+    fn history_drops_a_dead_process_whose_pid_is_reused() {
+        let mut h = History::default();
+        let all = table(&[(2, 0, "update.exe"), (3, 2, "tidal.exe")]);
+        h.merge(all.clone());
+        let mut live = all.clone();
+        live.remove(&2);
+        h.merge(live.clone());
+        live.insert(2, Proc { pid: 2, ppid: 0, name: "new.exe".into(), created: 99, alive: true });
+        let merged = h.merge(live);
+        assert!(merged[&2].alive);
+        assert_eq!(merged[&2].name, "new.exe");
+        assert!(ancestors(&merged, 3).is_empty(), "the newcomer is not tidal's parent");
     }
 
     #[test]

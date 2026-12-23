@@ -30,6 +30,10 @@ pub fn write(msg: &str) {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
     if let Ok(mut file) = log.lock() {
+        // Start over rather than grow without limit during a long session.
+        if file.metadata().map(|m| m.len() > MAX_BYTES).unwrap_or(false) {
+            let _ = file.set_len(0);
+        }
         let _ = writeln!(file, "[day {} {h:02}:{m:02}:{s:02} UTC] {msg}", secs / 86_400);
     }
 }

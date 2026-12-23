@@ -22,6 +22,15 @@ pub fn latest_pack_url(html: &str) -> Option<String> {
     best.map(|n| format!("{PREFIX}{n}.zip"))
 }
 
+/// Whether Windows' signature check passed and names VB-Audio's author.
+/// `report` is "Status|Subject" as PowerShell's Get-AuthenticodeSignature
+/// gives them.
+pub fn signature_is_vb_audio(report: &str) -> bool {
+    let Some((status, subject)) = report.split_once('|') else { return false };
+    let subject = subject.to_uppercase();
+    status.trim() == "Valid" && (subject.contains("BUREL") || subject.contains("VB-AUDIO"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,6 +48,16 @@ mod tests {
     fn none_when_absent_or_malformed() {
         assert_eq!(latest_pack_url("<html></html>"), None);
         assert_eq!(latest_pack_url(&format!("{PREFIX}.zip {PREFIX}12.exe")), None);
+    }
+
+    #[test]
+    fn signature_must_be_valid_and_from_vb_audio() {
+        let subject = "CN=BUREL VINCENT Entrepreneur individuel, O=BUREL VINCENT Entrepreneur individuel, C=FR";
+        assert!(signature_is_vb_audio(&format!("Valid|{subject}")));
+        assert!(!signature_is_vb_audio(&format!("HashMismatch|{subject}")));
+        assert!(!signature_is_vb_audio("Valid|CN=Somebody Else"));
+        assert!(!signature_is_vb_audio("NotSigned|"));
+        assert!(!signature_is_vb_audio(""));
     }
 
     #[test]

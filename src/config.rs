@@ -16,6 +16,9 @@ pub struct Config {
     pub output_device: String,
     /// Whether the user has been asked about installing VB-Cable.
     pub asked_cable: bool,
+    /// Only send apps playing on Windows' default output device. Off by
+    /// default: every app with audio goes to the mix, whatever it plays on.
+    pub only_default_device: bool,
 }
 
 impl Default for Config {
@@ -34,29 +37,46 @@ impl Default for Config {
             .collect(),
             output_device: "CABLE Input".to_string(),
             asked_cable: false,
+            only_default_device: false,
         }
     }
 }
 
+/// `Spotify` / ` SPOTIFY.EXE ` -> `spotify.exe`, the form process names take.
+fn normalize(names: &BTreeSet<String>) -> BTreeSet<String> {
+    names
+        .iter()
+        .map(|n| n.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .map(|n| if n.ends_with(".exe") { n } else { format!("{n}.exe") })
+        .collect()
+}
+
 impl Config {
-    pub fn load(path: &Path) -> Config {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+    /// Read the settings. A missing file gives the defaults. A file that
+    /// exists but cannot be understood is an error: guessing "no music apps"
+    /// would send music to the VOD.
+    pub fn load(path: &Path) -> Result<Config, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+        };
+        let mut config: Config = serde_json::from_str(&text)
+            .map_err(|e| format!("could not understand {}: {e}", path.display()))?;
+        config.music = normalize(&config.music);
+        config.ignore = normalize(&config.ignore);
+        Ok(config)
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let text = serde_json::to_string_pretty(self).expect("config serializes");
-        std::fs::write(path, text)
+        crate::util::write_atomic(path, &text)
     }
 
     /// Tick or untick an app as music.
     pub fn toggle_music(&mut self, name: &str) {
-        let name = name.to_lowercase();
+        let name = name.trim().to_lowercase();
         if !self.music.remove(&name) {
             self.music.insert(name);
         }
@@ -101,19 +121,39 @@ mod tests {
         let mut c = Config::default();
         c.toggle_music("tidal.exe");
         c.save(&path).unwrap();
-        assert_eq!(Config::load(&path), c);
+        assert_eq!(Config::load(&path).unwrap(), c);
 
         std::fs::write(&path, r#"{"music":["spotify.exe"]}"#).unwrap();
-        let loaded = Config::load(&path);
+        let loaded = Config::load(&path).unwrap();
         assert!(loaded.music.contains("spotify.exe"));
         assert_eq!(loaded.output_device, "CABLE Input");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn missing_or_broken_file_gives_defaults() {
-        let path = std::env::temp_dir().join("one-thing-does-not-exist.json");
-        assert_eq!(Config::load(&path), Config::default());
+    fn hand_edited_names_are_normalized() {
+        let dir = std::env::temp_dir().join(format!("one-thing-norm-{}", std::process::id()));
+        let path = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"music":["Spotify.exe"," TIDAL ",""],"ignore":["OBS64"]}"#).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.music, ["spotify.exe", "tidal.exe"].iter().map(|s| s.to_string()).collect());
+        assert!(loaded.ignore.contains("obs64.exe"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_file_gives_defaults_but_broken_file_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("one-thing-broken-{}", std::process::id()));
+        let path = dir.join("config.json");
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"music":["spotify.exe""#).unwrap();
+        assert!(Config::load(&path).is_err());
+        std::fs::write(&path, "").unwrap();
+        assert!(Config::load(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -110,7 +110,9 @@ pub fn set_autostart(enabled: bool) {
     let value = HSTRING::from(RUN_VALUE);
     unsafe {
         if enabled {
-            let command: Vec<u16> = format!("\"{}\"", installed_exe().display())
+            // Normally the installed copy; a --portable copy registers itself.
+            let exe = std::env::current_exe().unwrap_or_else(|_| installed_exe());
+            let command: Vec<u16> = format!("\"{}\"", exe.display())
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
