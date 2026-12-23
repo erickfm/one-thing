@@ -211,12 +211,7 @@ pub fn register() {
     }
 }
 
-const UNINSTALL_ASK: &str = "Remove one thing from this PC?\n\n\
-Its settings, including your list of music apps, will be deleted.";
-
-const UNINSTALL_CABLE_ASK: &str = "Also remove VB-Cable, the audio driver one thing installed?\n\n\
-Choose No if anything else on this PC uses VB-Cable, or if you plan to install one thing again.\n\n\
-Removing it needs administrator permission and a restart of Windows.";
+const UNINSTALL_ASK: &str = "Uninstall one thing?";
 
 /// `one-thing.exe --uninstall`: remove everything this program put on the
 /// PC. With `--quiet` nothing is asked; add `--remove-cable` to take
@@ -241,7 +236,9 @@ pub fn uninstall(args: &[String]) {
     let remove_cable = if quiet {
         args.iter().any(|a| a == "--remove-cable")
     } else {
-        cable_present && we_installed_cable && crate::win::ask_box(UNINSTALL_CABLE_ASK)
+        // Take out the cable too if this program put it there. Windows asks
+        // for permission; saying no there just leaves it installed.
+        cable_present && we_installed_cable
     };
 
     // Stop the copy in the tray and give it a moment to go.
@@ -254,19 +251,13 @@ pub fn uninstall(args: &[String]) {
     }
     let _ = std::fs::remove_file(start_menu_shortcut());
 
-    let mut cable_note = "";
+    let mut restart = "";
     if remove_cable {
-        cable_note = match crate::win::cable::uninstall() {
-            Ok(()) => "\n\nVB-Cable was removed too. Restart Windows to finish removing it.",
-            Err(e) => {
-                match e {
-                    crate::win::cable::InstallError::Cancelled => logln!("VB-Cable removal cancelled"),
-                    crate::win::cable::InstallError::Failed(e) => logln!("VB-Cable removal failed: {e}"),
-                }
-                "\n\nVB-Cable could not be removed automatically. You can remove \
-                 \"VB-Audio Virtual Cable\" from Windows' installed apps list."
-            }
-        };
+        match crate::win::cable::uninstall() {
+            Ok(()) => restart = " Restart Windows to finish removing VB-Cable.",
+            Err(crate::win::cable::InstallError::Cancelled) => logln!("VB-Cable removal cancelled"),
+            Err(crate::win::cable::InstallError::Failed(e)) => logln!("VB-Cable removal failed: {e}"),
+        }
     }
     crate::win::cable::clean_temp();
 
@@ -285,11 +276,8 @@ pub fn uninstall(args: &[String]) {
 
     if !quiet {
         crate::win::info_box(&format!(
-            "one thing has been removed.{cable_note}\n\n\
-             In Streamlabs, turn the VOD track back ON for Desktop Audio, and delete the \
-             \"VOD audio (no music)\" source. Otherwise your VODs will have no game or desktop sound.\n\n\
-             If MixItUp uses the song command, remove that too.\n\n\
-             To install one thing again, just run the downloaded one-thing.exe."
+            "one thing has been removed.{restart}\n\n\
+             In Streamlabs, turn the VOD track back on for Desktop Audio."
         ));
     }
 }

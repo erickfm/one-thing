@@ -23,19 +23,13 @@ for the live track.
    [latest release](../../releases/latest) and run it.
 2. Windows may show "Windows protected your PC" because the file is not
    signed. Click **More info**, then **Run anyway**.
-3. It installs itself: it starts with Windows, appears in the Start menu and
-   in Windows' installed apps list, and shows a round icon next to the clock.
-   Windows may hide the icon behind the **^** arrow; drag it onto the taskbar.
-   You can delete the downloaded file afterwards.
-4. It offers to download and install
-   [VB-Cable](https://vb-audio.com/Cable/), the free virtual audio device it
-   plays into. It checks the download is signed by VB-Audio first. Approve the
-   permission prompts. It then tells you whether VB-Cable is working or
-   Windows needs a restart, and shows the Streamlabs steps below.
-5. **Keep your headphones or speakers as the Windows output device.** If
-   Windows switches the output to "CABLE Input" after the install, switch it
-   back. The same goes for the microphone and "CABLE Output". One thing warns
-   you about either and offers to open Windows' sound settings.
+3. It installs itself and asks one question: whether to install
+   [VB-Cable](https://vb-audio.com/Cable/), the free audio driver it plays
+   into. Say yes and approve Windows' permission prompts. It checks the
+   download is signed by VB-Audio, and puts your default output and
+   microphone back if Windows switches them to the cable.
+4. When it says it is ready, click the round icon next to the clock (it may be
+   behind the **^** arrow). Your microphone and headphones work as before.
 
 To update, download the new exe and run it; it replaces the running copy and
 keeps your settings.
@@ -81,7 +75,7 @@ music)" on both tracks, and add the music app with Streamlabs' own
 
 Click the tray icon. Apps that are playing audio are listed by name; tick the
 ones that are music. The choice is remembered. You can tick more than one.
-"How to set up Streamlabs…" in the same menu shows the steps above.
+"Streamlabs setup…" in the same menu shows the steps above.
 
 - **Green icon with a 1**: working, and at least one music app is ticked.
 - **Red icon with a !**: something needs attention. The top line of the menu
@@ -122,7 +116,7 @@ One thing can report the song that is playing. It reads Windows' own media
 controls, so it works with Tidal, Spotify, YouTube Music in a browser, and
 most other players, and it replaces the old `getSpotifySong.js` script.
 
-- **MixItUp:** tray menu > **Song command for MixItUp…** shows the exact
+- **MixItUp:** tray menu > **MixItUp song command…** shows the exact
   program path and argument (`--song`) to put in an External Program action.
   It prints `Now playing: SONG by ARTIST`, or `No track is currently
   playing.`, the same wording as the old script.
@@ -147,12 +141,11 @@ another app is never announced as the song.
 Tray menu > **Uninstall…**, or Windows Settings > Apps > Installed apps >
 **one thing** > Uninstall. It asks once, then removes everything it added: the
 program, its settings and log, the Start menu shortcut, the start-with-Windows
-entry and the installed-apps entry. If one thing installed VB-Cable it also
-offers to remove that (needs administrator permission and a restart).
+entry, the installed-apps entry, and VB-Cable if one thing installed it
+(Windows asks for permission; restart afterwards).
 
-Afterwards, in Streamlabs, turn Desktop Audio's VOD track back **on** and
-delete the "VOD audio (no music)" source, or your VODs will have no desktop
-sound.
+Afterwards, in Streamlabs, turn Desktop Audio's VOD track back **on**, or your
+VODs will have no desktop sound.
 
 To reinstall, run the downloaded `one-thing.exe` again. It starts from
 scratch, so tick your music apps again; the Streamlabs setup does not need

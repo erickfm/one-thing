@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod cable;
+mod defaults;
 mod diag;
 mod install;
 pub mod log;

@@ -405,6 +405,11 @@ pub fn run(out_path: &str) {
     test_cable_round_trip(&mut report);
     test_music_exclusion(&mut report);
     test_tree_semantics(&mut report);
+    // Last, because it moves the default device the tests above play on.
+    match crate::win::defaults::switch_test() {
+        Ok(detail) => report.check("default device can be put back", true, &detail),
+        Err(detail) => report.check("default device can be put back", false, &detail),
+    }
     let _ = writeln!(report.text, "{}", if report.failed { "RESULT: FAILED" } else { "RESULT: ok" });
     print!("{}", report.text);
     let _ = std::fs::write(out_path, &report.text);

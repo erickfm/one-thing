@@ -25,57 +25,27 @@ const SOURCE_NAME: &str = "VOD audio (no music)";
 
 fn help_text() -> String {
     format!(
-        "Streamlabs Desktop setup (one time, about 5 minutes):\n\n\
-1. Settings > Output: turn on \"Twitch VOD\". (In Simple mode, turn on \"Advanced encoder settings\" first. \
-It is not available when multistreaming.)\n\n\
-2. Add a source: Audio Input Capture, device \"CABLE Output (VB-Audio Virtual Cable)\". \
-Name it \"{SOURCE_NAME}\". Add the same source to every scene you stream with (Add Source > add existing).\n\n\
-3. Click the gear above the audio mixer:\n\
-   - Desktop Audio: Stream ON, VOD OFF. This is the one that keeps music out.\n\
-   - {SOURCE_NAME}: Stream OFF, VOD ON.\n\
-   - Mic: both ON.\n\n\
-4. In the one thing menu, tick every app that plays music.\n\n\
-5. Check it: play only a song. The \"{SOURCE_NAME}\" meter must stay still while Desktop Audio moves. \
-Then play a game or a video: both meters must move.\n\n\
-6. Do a two-minute test stream with a song playing, then watch the VOD. \
-Do this again after Streamlabs updates.\n\n\
-Keep your headphones or speakers as the Windows output device, never CABLE Input."
+        "Streamlabs setup (one time)\n\n\
+1. Settings > Output: turn on \"Twitch VOD\".\n\
+2. Add a source: Audio Input Capture > CABLE Output. Name it \"{SOURCE_NAME}\".\n\
+3. Gear above the mixer:\n\
+      Desktop Audio: Stream only\n\
+      {SOURCE_NAME}: VOD only\n\
+      Mic: both\n\
+4. Tick your music apps in the one thing menu.\n\n\
+Test: play a song. Only the Desktop Audio meter should move."
     )
 }
 
-const WELCOME: &str = "one thing is installed and running.\n\n\
-It lives next to the clock: a round icon, green with a 1 when all is well, red with a ! when it needs you. \
-Windows may hide it behind the ^ arrow; drag it out onto the taskbar so you can always see it.\n\n\
-It starts with Windows, and it is in the Start menu if you ever quit it. \
-You can delete the file you downloaded.";
+const READY: &str = "one thing is ready.\n\n\
+Click the round icon next to the clock (it may be behind the ^ arrow) to pick your music apps and see the Streamlabs steps.";
 
-const CABLE_PROMPT: &str = "one thing needs VB-Cable, a free audio driver from VB-Audio. \
-It takes about a minute to install.\n\n\
-Install it now?\n\n\
-Windows will ask for permission, possibly twice. The publisher shown is VB-Audio or Vincent Burel.";
+const CABLE_PROMPT: &str = "one thing needs VB-Cable, a free audio driver. Install it now?";
 
-const CABLE_LATER: &str = "VB-Cable was not installed, and one thing cannot work without it.\n\n\
-You can install it any time: click the one thing icon and choose \"Install VB-Cable…\".";
+const CABLE_RESTART: &str = "Restart Windows to finish installing VB-Cable.";
 
-const CABLE_MANUAL: &str = "one thing could not install VB-Cable by itself.\n\n\
-The VB-Audio page will open now. On that page:\n\
-1. Download VB-CABLE Driver (a ZIP file).\n\
-2. Open the ZIP and choose \"Extract all\".\n\
-3. Right-click VBCABLE_Setup_x64 and choose \"Run as administrator\".\n\
-4. Click \"Install Driver\", then restart Windows.\n\n\
-one thing picks it up by itself after that.";
-
-const OUTPUT_IS_CABLE: &str = "Windows is playing all sound into VB-Cable instead of your headphones or speakers.\n\n\
-That sends every app, music included, straight into the VOD, and you hear nothing.\n\n\
-Open Windows sound settings now, so you can choose your headphones or speakers as the output?";
-
-const MIC_IS_CABLE: &str = "Windows is using VB-Cable (\"CABLE Output\") as your microphone.\n\n\
-Discord, and anything else set to the default microphone, would send desktop sound in place of your voice.\n\n\
-Open Windows sound settings now, so you can choose your real microphone as the input?";
-
-const QUIT_ASK: &str = "Quit one thing?\n\n\
-While it is not running, your VOD has no game or desktop sound.\n\n\
-To start it again: Start menu > one thing.";
+const CABLE_MANUAL: &str = "VB-Cable could not be installed automatically.\n\n\
+Its download page will open: run VBCABLE_Setup_x64 as administrator, then restart Windows.";
 
 /// Everything the menu shows. The menu is rebuilt only when this changes.
 #[derive(Clone, PartialEq)]
@@ -130,10 +100,10 @@ fn status_line(view: &View) -> String {
         Output::Ok => {}
     }
     if status.cable_is_default {
-        return "⚠  Windows is playing into VB-Cable: switch output to your headphones".to_string();
+        return "⚠  Windows output is set to VB-Cable: switch it to your headphones".to_string();
     }
     if status.cable_is_default_mic {
-        return "⚠  Windows is using VB-Cable as your microphone: choose your real mic".to_string();
+        return "⚠  Windows microphone is set to VB-Cable: switch it to your real mic".to_string();
     }
     if !status.on_cable.is_empty() {
         return format!("⚠  {} is playing into VB-Cable, so it IS in the VOD", view.labels(&status.on_cable));
@@ -164,6 +134,9 @@ fn build_menu(view: &View) -> Menu {
     let _ = menu.append(&label(&status_line(view)));
     if status.paused {
         let _ = menu.append(&MenuItem::with_id("resume", "Resume", true, None));
+    }
+    if status.output == Output::Ok && (status.cable_is_default || status.cable_is_default_mic) {
+        let _ = menu.append(&MenuItem::with_id("sound", "Open sound settings…", true, None));
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&label("Music apps (kept out of the VOD)"));
@@ -212,8 +185,8 @@ fn build_menu(view: &View) -> Menu {
         };
         let _ = menu.append(&MenuItem::with_id("install", text, !view.installing, None));
     }
-    let _ = menu.append(&MenuItem::with_id("help", "How to set up Streamlabs…", true, None));
-    let _ = menu.append(&MenuItem::with_id("song", "Song command for MixItUp…", true, None));
+    let _ = menu.append(&MenuItem::with_id("help", "Streamlabs setup…", true, None));
+    let _ = menu.append(&MenuItem::with_id("song", "MixItUp song command…", true, None));
     let _ = menu.append(&CheckMenuItem::with_id(
         "autostart",
         "Start with Windows",
@@ -250,12 +223,18 @@ fn wait_for_output(shared: &Shared, limit: Duration, want_ok: bool) -> Output {
     }
 }
 
-/// Install VB-Cable and tell her how it went. Runs on its own thread.
-fn install_cable(shared: &Shared, installing: &AtomicBool) {
+/// Install VB-Cable. Says nothing when it simply works, unless `announce`.
+/// Runs on its own thread.
+fn install_cable(shared: &Shared, installing: &AtomicBool, announce: bool) {
     if installing.swap(true, Ordering::SeqCst) {
         return;
     }
-    match cable::install() {
+    // Windows tends to make a new audio device the default. Remember what
+    // she had, and put it back afterwards.
+    let defaults = crate::win::defaults::current();
+    let result = cable::install();
+    crate::win::defaults::restore(&defaults);
+    match result {
         Ok(()) => {
             {
                 let mut config = lock(&shared.config);
@@ -263,20 +242,17 @@ fn install_cable(shared: &Shared, installing: &AtomicBool) {
                 let _ = config.save(&shared.config_path);
             }
             // The output thread retries every two seconds.
-            if wait_for_output(shared, Duration::from_secs(30), true) == Output::Ok {
-                info_box("VB-Cable is working.\n\nNext: set up Streamlabs. The steps are on the next screen, \
-                          and always in the one thing menu under \"How to set up Streamlabs…\".");
-                info_box(&help_text());
-            } else {
-                info_box("VB-Cable was installed, but Windows needs a restart before it works.\n\n\
-                          Restart Windows. one thing starts by itself afterwards, and its icon shows whether \
-                          VB-Cable is working.");
+            let working = wait_for_output(shared, Duration::from_secs(30), true) == Output::Ok;
+            // The devices can appear a little after the installer exits.
+            crate::win::defaults::restore(&defaults);
+            if !working {
+                info_box(CABLE_RESTART);
+            } else if announce {
+                info_box(READY);
             }
         }
-        Err(InstallError::Cancelled) => {
-            logln!("VB-Cable install cancelled at the permission prompt");
-            info_box(CABLE_LATER);
-        }
+        // She said no at Windows' permission prompt; the menu still offers it.
+        Err(InstallError::Cancelled) => logln!("VB-Cable install cancelled at the permission prompt"),
         Err(InstallError::Failed(e)) => {
             logln!("VB-Cable install failed: {e}");
             warn_box(CABLE_MANUAL);
@@ -286,35 +262,25 @@ fn install_cable(shared: &Shared, installing: &AtomicBool) {
     installing.store(false, Ordering::SeqCst);
 }
 
-/// The messages shown at start, one after another so they never pile up.
-fn first_run(shared: Arc<Shared>, installing: Arc<AtomicBool>, installed: bool, updated: bool, broken: bool) {
+/// The only messages shown at start: at most one question and one answer,
+/// one after the other. An ordinary start or an update shows nothing.
+fn first_run(shared: Arc<Shared>, installing: Arc<AtomicBool>, installed: bool, broken: bool) {
     if broken {
-        warn_box(
-            "one thing could not read its saved settings, so it no longer knows which apps are music.\n\n\
-             It has PAUSED so that no music can slip into the VOD. Click the one thing icon, \
-             tick your music apps again, then choose \"Resume\".",
-        );
+        warn_box("one thing lost its settings and has paused. Tick your music apps again, then choose Resume in its menu.");
         return;
     }
-    if updated {
-        info_box(&format!(
-            "one thing was updated to version {}. Your music apps were kept.",
-            env!("CARGO_PKG_VERSION")
-        ));
-    }
-    if installed {
-        info_box(WELCOME);
-    }
-    // Ask about VB-Cable whenever it is missing: nothing works without it.
     match wait_for_output(&shared, Duration::from_secs(8), false) {
         Output::Missing => {
-            if ask_box(CABLE_PROMPT) {
-                install_cable(&shared, &installing);
-            } else {
-                info_box(CABLE_LATER);
+            // Ask once per install; after that the red icon and menu say it.
+            let ask = installed || !std::mem::replace(&mut lock(&shared.config).asked_cable, true);
+            if ask {
+                let _ = lock(&shared.config).save(&shared.config_path);
+                if ask_box(CABLE_PROMPT) {
+                    install_cable(&shared, &installing, installed);
+                }
             }
         }
-        Output::Ok if installed => info_box(&help_text()),
+        _ if installed => info_box(READY),
         _ => {}
     }
 }
@@ -334,11 +300,7 @@ fn load_config(path: &std::path::Path) -> (Config, bool) {
 
 fn song_command_text() -> String {
     format!(
-        "To show the current song from MixItUp, add an \"External Program\" action:\n\n\
-         Program:\n{}\n\n\
-         Arguments:\n--song\n\n\
-         It answers with \"Now playing: SONG by ARTIST\", using your ticked music apps.\n\n\
-         Tip: press Ctrl+C on this window to copy the text.",
+        "MixItUp > External Program action\n\nProgram:\n{}\n\nArguments:\n--song\n\n(Ctrl+C copies this.)",
         install::installed_exe().display()
     )
 }
@@ -360,7 +322,7 @@ pub fn run(args: &[String]) {
         GetLastError() == ERROR_ALREADY_EXISTS
     };
     if already_running {
-        info_box("one thing is already running. Look for its round icon next to the clock (it may be behind the ^ arrow).");
+        info_box("one thing is already running: look next to the clock.");
         return;
     }
     let quit_event = QuitEvent::create();
@@ -423,8 +385,8 @@ pub fn run(args: &[String]) {
 
     {
         let (shared, installing) = (shared.clone(), installing.clone());
-        let (installed, updated) = (has("--installed"), has("--updated"));
-        std::thread::spawn(move || first_run(shared, installing, installed, updated, broken));
+        let installed = has("--installed");
+        std::thread::spawn(move || first_run(shared, installing, installed, broken));
     }
 
     unsafe {
@@ -468,7 +430,7 @@ pub fn run(args: &[String]) {
                     }
                     "install" => {
                         let (shared, installing) = (shared.clone(), installing.clone());
-                        std::thread::spawn(move || install_cable(&shared, &installing));
+                        std::thread::spawn(move || install_cable(&shared, &installing, false));
                     }
                     "help" => {
                         std::thread::spawn(|| info_box(&help_text()));
@@ -485,7 +447,8 @@ pub fn run(args: &[String]) {
                             let _ = std::process::Command::new(exe).arg("--uninstall").spawn();
                         }
                     }
-                    "quit" => quit = ask_box(QUIT_ASK),
+                    "quit" => quit = true,
+                    "sound" => cable::open("ms-settings:sound"),
                     _ => {}
                 }
             }
@@ -496,20 +459,6 @@ pub fn run(args: &[String]) {
 
         let now = make_view(&shared, &installing);
         if now != view {
-            // Device mix-ups Windows causes when VB-Cable is installed.
-            for (is_now, was, text, what) in [
-                (now.status.cable_is_default, view.status.cable_is_default, OUTPUT_IS_CABLE, "output"),
-                (now.status.cable_is_default_mic, view.status.cable_is_default_mic, MIC_IS_CABLE, "microphone"),
-            ] {
-                if is_now && !was {
-                    logln!("Windows' default {what} is the cable");
-                    std::thread::spawn(move || {
-                        if ask_box(text) {
-                            cable::open("ms-settings:sound");
-                        }
-                    });
-                }
-            }
             tray.set_menu(Some(Box::new(build_menu(&now))));
             let _ = tray.set_tooltip(Some(tooltip(&now)));
             if now.healthy() != view.healthy() {
