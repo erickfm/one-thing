@@ -197,6 +197,9 @@ fn build_menu(view: &View) -> Menu {
         };
         let _ = menu.append(&MenuItem::with_id("install", text, !view.installing, None));
     }
+    if status.names_pending {
+        let _ = menu.append(&MenuItem::with_id("names", "Rename the devices to sound - main / sound - music…", true, None));
+    }
     let _ = menu.append(&MenuItem::with_id("help", "Streamlabs setup…", true, None));
     let _ = menu.append(&MenuItem::with_id("song", "MixItUp song command…", true, None));
     let _ = menu.append(&CheckMenuItem::with_id(
@@ -480,6 +483,15 @@ pub fn run(args: &[String]) {
                     }
                     "quit" => quit = true,
                     "sound" => cable::open("ms-settings:sound"),
+                    "names" => {
+                        let manager = manager.thread().clone();
+                        std::thread::spawn(move || {
+                            if let Err(InstallError::Failed(e)) = cable::name_devices_elevated() {
+                                logln!("could not rename the devices as administrator: {e}");
+                            }
+                            manager.unpark();
+                        });
+                    }
                     _ => {}
                 }
             }

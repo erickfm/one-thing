@@ -562,7 +562,7 @@ pub fn run(out_path: &str) {
         test_two_devices(&mut report);
     }
     // Very last: it renames the devices.
-    let (done, hidden) = audio::name_cable_devices();
+    let (done, hidden) = audio::name_cable_devices(true);
     std::thread::sleep(Duration::from_secs(1));
     let names = |d| audio::device_names(d).unwrap_or_default();
     let (playback, recording) = (names(Direction::Render), names(Direction::Capture));

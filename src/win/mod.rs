@@ -46,6 +46,10 @@ pub fn run() {
         install::uninstall(&args);
         return;
     }
+    if args.iter().any(|a| a == "--name-devices") {
+        audio::name_devices_command();
+        return;
+    }
     if args.iter().any(|a| a == "--song") {
         song::print_song();
         return;

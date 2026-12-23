@@ -34,14 +34,6 @@ fn probe_formats(out: &mut String) {
             };
             let _ = writeln!(out, "    can run at {channels} ch {bits} bit: {verdict}");
         }
-        if name.contains("16") {
-            let stereo = WaveFormat::new(16, 16, SampleType::Int, 48000, 2, None);
-            let result = device.get_id().map_err(|e| e.to_string()).and_then(|id| {
-                crate::win::defaults::set_format(&id, &stereo).map_err(|e| e.to_string())
-            });
-            std::thread::sleep(Duration::from_secs(2));
-            let _ = writeln!(out, "    switch to stereo: {result:?}; now {}", describe(&device));
-        }
     }
 }
 

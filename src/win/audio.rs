@@ -71,6 +71,9 @@ pub struct Status {
     pub failed: BTreeSet<String>,
     /// Music apps playing straight into the cable, bypassing this program.
     pub on_cable: BTreeSet<String>,
+    /// The devices still have VB-Audio's names because this account is not
+    /// allowed to rename them.
+    pub names_pending: bool,
     /// Proper names for the apps listed (`chrome.exe` -> `Google Chrome`).
     pub labels: BTreeMap<String, String>,
 }
@@ -266,25 +269,46 @@ fn cable_devices(direction: Direction) -> Vec<(String, String)> {
     found
 }
 
-/// Give the virtual devices names that say what they are for, and hide
-/// VB-Cable's spare input. Returns true once nothing is left to do, and the
-/// id of a device it hid.
-pub fn name_cable_devices() -> (bool, Option<String>) {
+/// The name a virtual device should have, or None for the spare one.
+fn wanted_name(name: &str) -> Option<&'static str> {
+    if is_spare_cable(name) {
+        None
+    } else if is_music_cable(name) {
+        Some(MUSIC_NAME)
+    } else {
+        Some(MAIN_NAME)
+    }
+}
+
+/// Do the virtual devices all carry their clear names already?
+pub fn names_ok() -> bool {
+    [Direction::Render, Direction::Capture].into_iter().all(|direction| {
+        cable_devices(direction)
+            .iter()
+            .all(|(_, name)| wanted_name(name).is_none_or(|w| name.starts_with(&format!("{w} ("))))
+    })
+}
+
+/// Give the virtual devices names that say what they are for and, with
+/// `hide`, hide VB-Cable's spare input. Returns true once nothing is left to
+/// do, and the id of a device it hid.
+pub fn name_cable_devices(hide: bool) -> (bool, Option<String>) {
     let mut done = true;
     let mut hidden = None;
     for direction in [Direction::Render, Direction::Capture] {
         for (id, name) in cable_devices(direction) {
-            if is_spare_cable(&name) {
-                match crate::win::defaults::set_visible(&id, false) {
-                    Ok(()) => {
-                        logln!("hid the spare device '{name}'");
-                        hidden = Some(id);
+            let Some(wanted) = wanted_name(&name) else {
+                if hide {
+                    match crate::win::defaults::set_visible(&id, false) {
+                        Ok(()) => {
+                            logln!("hid the spare device '{name}'");
+                            hidden = Some(id);
+                        }
+                        Err(e) => logln!("could not hide '{name}': {e}"),
                     }
-                    Err(e) => logln!("could not hide '{name}': {e}"),
                 }
                 continue;
-            }
-            let wanted = if is_music_cable(&name) { MUSIC_NAME } else { MAIN_NAME };
+            };
             if name.starts_with(&format!("{wanted} (")) {
                 continue;
             }
@@ -298,6 +322,22 @@ pub fn name_cable_devices() -> (bool, Option<String>) {
         }
     }
     (done, hidden)
+}
+
+/// `one-thing.exe --name-devices`, run as administrator: rename the devices
+/// where an ordinary account is not allowed to. Waits a little for devices
+/// that were only just installed.
+pub fn name_devices_command() {
+    let _ = initialize_mta();
+    for _ in 0..20 {
+        let both = matches!(find_device("CABLE Input", Direction::Render), Ok(Some(_)))
+            && matches!(find_music_device(), Ok(Some(_)));
+        let (done, _) = name_cable_devices(false);
+        if both && done {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// Undo `name_cable_devices`, for an uninstall that leaves the drivers.
@@ -580,18 +620,27 @@ fn manage(shared: &Arc<Shared>) {
         // devices changed under it.
         let real_run = !shared.config_path.as_os_str().is_empty();
         if real_run
-            && naming_tries < 3
             && lock(&shared.status).output == Output::Ok
             && named_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))
         {
             named_at = Some(Instant::now());
-            let (done, hidden) = name_cable_devices();
-            naming_tries = if done { 3 } else { naming_tries + 1 };
-            if let Some(id) = hidden {
-                let mut config = lock(&shared.config);
-                config.hidden_device = Some(id);
-                let _ = config.save(&shared.config_path);
+            if naming_tries < 3 {
+                let (_, hidden) = name_cable_devices(true);
+                naming_tries += 1;
+                if let Some(id) = hidden {
+                    let mut config = lock(&shared.config);
+                    config.hidden_device = Some(id);
+                    let _ = config.save(&shared.config_path);
+                }
+                // Names take a moment to show.
+                std::thread::sleep(Duration::from_millis(300));
             }
+            let pending = !names_ok();
+            if pending {
+                // A device installed later gets another go.
+                naming_tries = naming_tries.min(2);
+            }
+            lock(&shared.status).names_pending = pending && naming_tries >= 2;
         }
         // Retried now and then, in case Windows switches it again.
         if real_run

@@ -194,15 +194,19 @@ fn run_setups(params: &str, main: bool, music: bool) -> Result<(), InstallError>
             return Err(e.into());
         }
     };
-    let result = match setups.as_slice() {
-        [] => Ok(0),
-        [one] => run_elevated(one, params, &dir, false),
-        // Several: one administrator prompt for all of them, by having the
-        // command prompt run them one after the other.
-        many => {
-            let line: Vec<String> = many.iter().map(|s| format!("\"{}\" {params}", s.display())).collect();
-            run_elevated(&system_tool("cmd.exe"), &format!("/c \"{}\"", line.join(" & ")), &dir, true)
+    // One administrator prompt for everything, by having the command prompt
+    // run the steps one after the other. After an install, the devices are
+    // renamed in the same go, which an ordinary account may not do.
+    let mut steps: Vec<String> = setups.iter().map(|s| format!("\"{}\" {params}", s.display())).collect();
+    if params.starts_with("-i") {
+        if let Ok(exe) = std::env::current_exe() {
+            steps.push(format!("\"{}\" --name-devices", exe.display()));
         }
+    }
+    let result = if setups.is_empty() {
+        Ok(0)
+    } else {
+        run_elevated(&system_tool("cmd.exe"), &format!("/c \"{}\"", steps.join(" & ")), &dir, true)
     };
     let _ = std::fs::remove_dir_all(&dir);
     let code = result?;
@@ -216,6 +220,15 @@ fn run_setups(params: &str, main: bool, music: bool) -> Result<(), InstallError>
 pub fn install(main: bool, music: bool) -> Result<(), InstallError> {
     // -i installs, -h hides the installer's own window.
     run_setups("-i -h", main, music)
+}
+
+/// Rename the devices as administrator (one permission prompt).
+pub fn name_devices_elevated() -> Result<(), InstallError> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    run_elevated(&exe, "--name-devices", &std::env::temp_dir(), true).map(|_| ())
 }
 
 /// Remove the cables asked for, using VB-Audio's own installers.

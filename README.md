@@ -3,12 +3,15 @@
 Keeps music out of your Twitch VOD while live viewers still hear it.
 
 A small Windows tray app. Tick the apps that play music. One thing then gives
-your streaming app a sound device called **sound - main** that carries every
-app except the ticked ones. You put that on the stream and VOD tracks, and add
-your music app as a second source on the stream track only.
+your streaming app two sound devices to capture:
 
-You hear everything as normal, with no added delay; nothing about how your
-apps play sound is changed.
+- **sound - main**: every app except the ticked ones. New apps and games land
+  here by themselves.
+- **sound - music**: only the ticked ones.
+
+Put "sound - main" on the stream and VOD tracks, and "sound - music" on the
+stream track only. You hear everything as normal, with no added delay; nothing
+about how your apps play sound is changed.
 
 > **Status: tested automatically, not yet on a streaming PC.** Every build
 > runs an end-to-end check on a Windows build machine with VB-Cable installed
@@ -21,11 +24,13 @@ apps play sound is changed.
    [latest release](../../releases/latest) and run it.
 2. Windows may show "Windows protected your PC" because the file is not
    signed. Click **More info**, then **Run anyway**.
-3. It installs itself and asks one question: whether to install
-   [VB-Cable](https://vb-audio.com/Cable/), the free audio driver it plays
-   into. Say yes and approve Windows' permission prompts. It checks the
-   download is signed by VB-Audio, and puts your default output and
-   microphone back if Windows switches them to the cable.
+3. It installs itself and asks one question: whether to install the two free
+   audio drivers it plays into, [VB-Cable and Hi-Fi Cable](https://vb-audio.com/Cable/)
+   from VB-Audio. Say yes and approve Windows' permission prompts (one for
+   administrator rights, one per driver to trust the publisher, Vincent Burel
+   of VB-Audio). It checks the downloads are signed by VB-Audio, renames the
+   devices to "sound - main" and "sound - music", and puts your default output
+   and microphone back if Windows switches them.
 4. When it says it is ready, click the round icon next to the clock (it may be
    behind the **^** arrow). Your microphone and headphones work as before.
 
@@ -43,31 +48,24 @@ Twitch VOD track (Settings > Output):
 
 1. **Settings > Audio**: set **Desktop Audio Device** to **Disabled**.
    Otherwise everything is heard twice.
-2. Add two sources:
-   - **sound - main**: Audio Output Capture, device
-     "sound - main (VB-Audio Virtual Cable)".
-   - **sound - music**: Application Audio Capture, and pick your music app.
+2. Add two **Audio Output Capture** sources (Audio Input Capture works too;
+   the devices appear in both lists under the same names):
+   - **sound - main**, device "sound - main (VB-Audio Virtual Cable)"
+   - **sound - music**, device "sound - music (VB-Audio Hi-Fi Cable)"
 3. Open **Advanced Audio Settings** (the gear above the mixer):
    | Source | Track 1 (stream) | Track 2 (VOD) |
    |---|---|---|
    | sound - main | on | on |
    | sound - music | on | **off** |
    | Mic | on | on |
-4. Click the tray icon and tick every app that plays music. Tick the same app
-   you picked for "sound - music".
+4. Click the tray icon and tick every app that plays music.
 5. Check it: play only a song and only the "sound - music" meter moves. Play
    a game or a video and only "sound - main" moves. A local recording with
    both tracks shows what each one gets.
 
-One thing renames VB-Cable's devices to "sound - main" itself and hides
-VB-Cable's spare "16ch" input.
-
-**Why "sound - music" is not a device too:** VB-Cable is one cable, and its
-second input cannot be open at the same time as the first (measured in the
-self-test). If a second virtual cable from VB-Audio (the "Hi-Fi Cable") is
-installed, one thing plays the ticked music apps into it and renames it
-"sound - music", so it can be an Audio Output Capture as well. That path has
-not been tested end to end.
+If the devices still show VB-Audio's own names ("CABLE Input" is main,
+"Hi-Fi Cable Input" is music), choose **Rename the devices…** in the tray
+menu; Windows asks for administrator permission once.
 
 OBS Studio works the same way.
 
@@ -103,10 +101,10 @@ Things to know:
   before it is noticed.
 - **The streaming app itself is never captured**, because its own sources
   already go to both tracks.
-- **"sound - main" runs roughly 50 to 80 milliseconds late.** If you notice,
-  give the source a negative sync offset.
-- **Everything except music reaches the stream through one thing**, so it has
-  to be running while you stream.
+- **Both mixes run roughly 50 to 80 milliseconds late.** If you notice, give
+  the two sources a negative sync offset.
+- **Everything the stream hears passes through one thing**, music included,
+  so it has to be running while you stream.
 - **If the settings file is damaged**, one thing pauses the mix and asks you
   to tick your music apps again, rather than guess that nothing is music.
 - **This only affects the VOD.** Music played live can still get a DMCA
@@ -157,11 +155,15 @@ redoing if you left it in place.
 
 Windows can capture the audio of one process and the processes it started
 directly ("process loopback"). One thing lists every process with an audio
-session, leaves out the music apps, the streaming app and itself, captures
-each remaining app, mixes them at 48 kHz stereo, and plays the mix into
-VB-Cable. A streaming app's capture of that device gets exactly that mix.
-Music apps are never captured into it in the first place. The list is
+session, leaves out the streaming app and itself, and captures each remaining
+app into one of two mixes at 48 kHz stereo: the ticked music apps (and
+whatever they started) into the music mix, everything else into the main mix.
+It plays the main mix into VB-Cable and the music mix into the Hi-Fi Cable. A
+streaming app capturing either device gets exactly that mix. The list is
 re-checked four times a second.
+
+Two separate cables are needed because VB-Cable's own second input cannot be
+open at the same time as its first (measured in the self-test).
 
 ## Testing
 
