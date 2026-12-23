@@ -91,6 +91,15 @@ fn set_default(id: &str, role: ERole) -> windows::core::Result<()> {
     }
 }
 
+/// Make a device the default for everything (sound, media and calls).
+pub fn make_default(id: &str) {
+    for role in [eConsole, eMultimedia, eCommunications] {
+        if let Err(e) = set_default(id, role) {
+            logln!("could not change the default device: {e}");
+        }
+    }
+}
+
 /// Put every default slot back to what it was in `before`, where it changed.
 /// Slots that had no device before are left alone.
 pub fn restore(before: &Defaults) {

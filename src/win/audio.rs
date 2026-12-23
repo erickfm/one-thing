@@ -186,6 +186,43 @@ pub fn find_device(prefix: &str, direction: Direction) -> Res<Option<Device>> {
     Ok(None)
 }
 
+/// Ids of the working devices of one kind that are not VB-Cable's.
+fn real_devices(direction: Direction, cable_prefix: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let Ok(enumerator) = DeviceEnumerator::new() else { return ids };
+    let Ok(devices) = enumerator.get_device_collection(direction) else { return ids };
+    for device in &devices {
+        let Ok(device) = device else { continue };
+        let Ok(name) = device.get_friendlyname() else { continue };
+        if !is_any_cable(&name, cable_prefix) {
+            if let Ok(id) = device.get_id() {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Windows made VB-Cable the default device: move the default back to a real
+/// one. For playback any real device beats the cable (she hears it at once
+/// and can change it). For the microphone only an unambiguous choice is
+/// made, since a wrong microphone would go unnoticed.
+fn move_defaults_off_cable(found: &Sessions, cable_prefix: &str) {
+    if found.cable_is_default {
+        if let Some(id) = real_devices(Direction::Render, cable_prefix).first() {
+            logln!("Windows' output was VB-Cable; switching it to a real device");
+            crate::win::defaults::make_default(id);
+        }
+    }
+    if found.cable_is_default_mic {
+        let mics = real_devices(Direction::Capture, cable_prefix);
+        if let [id] = mics.as_slice() {
+            logln!("Windows' microphone was VB-Cable; switching it to the real one");
+            crate::win::defaults::make_default(id);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Sessions {
     /// Processes with an audio session on a real playback device.
@@ -227,6 +264,11 @@ pub fn sessions(cable_prefix: &str, only_default: bool) -> Res<Sessions> {
         for control in &list {
             let Ok(control) = control else { continue };
             if matches!(control.get_state(), Ok(SessionState::Expired)) {
+                continue;
+            }
+            // An app that once played into the cable keeps an idle session
+            // there; only one playing right now counts.
+            if is_cable && !matches!(control.get_state(), Ok(SessionState::Active)) {
                 continue;
             }
             if let Ok(pid) = control.get_process_id() {
@@ -362,6 +404,7 @@ fn manage(shared: &Arc<Shared>) {
     let mut retry_at: HashMap<(u32, u64), Instant> = HashMap::new();
     // Proper app names, looked up once per exe name (None = has none).
     let mut labels: HashMap<String, Option<String>> = HashMap::new();
+    let mut defaults_fixed_at: Option<Instant> = None;
     let mut logged_underruns = 0u64;
     let mut last_stats_log = Instant::now();
 
@@ -384,6 +427,13 @@ fn manage(shared: &Arc<Shared>) {
                 Sessions::default()
             }
         };
+        // Retried now and then, in case Windows switches it again.
+        if (found.cable_is_default || found.cable_is_default_mic)
+            && defaults_fixed_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))
+        {
+            defaults_fixed_at = Some(Instant::now());
+            move_defaults_off_cable(&found, &prefix);
+        }
         let mut plan = plan::plan(&procs, &found.pids, &music, &ignore, self_pid);
         if paused {
             plan.capture.clear();
