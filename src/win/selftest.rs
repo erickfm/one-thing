@@ -414,6 +414,8 @@ fn test_music_exclusion(report: &mut Report) {
     // as ordinary apps.
     let config = Config { output_device: "(self-test: none)".into(), ..Config::default() };
     let shared = Arc::new(Shared::new(config, PathBuf::new()));
+    // Stand in for a music device, so the music mix is exercised too.
+    lock(&shared.status).music_output = audio::Output::Ok;
     let manager_shared = shared.clone();
     let manager = std::thread::spawn(move || audio::manager_loop(manager_shared));
     let collector = Collector::default();
