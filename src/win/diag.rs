@@ -66,7 +66,17 @@ pub fn run(out_path: &str) {
     if found.cable_is_default {
         let _ = writeln!(out, "WARNING: the default playback device is the cable");
     }
-    let name = |pid: &u32| table.get(pid).map(|p| p.name.clone()).unwrap_or_else(|| "?".into());
+    let name = |pid: &u32| {
+        let exe = table.get(pid).map(|p| p.name.clone()).unwrap_or_else(|| "?".into());
+        match procs::description(*pid) {
+            Some(label) => format!("{exe} ({label})"),
+            None => exe,
+        }
+    };
+    // A check that reading a program's proper name works on this PC.
+    if let Some(explorer) = table.values().find(|p| p.name == "explorer.exe") {
+        let _ = writeln!(out, "explorer.exe calls itself: {:?}", procs::description(explorer.pid));
+    }
     let _ = writeln!(out, "apps with audio sessions:");
     for pid in &found.pids {
         let _ = writeln!(out, "  {pid} {}", name(pid));

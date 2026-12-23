@@ -8,6 +8,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod config;
+mod icon;
 mod mixer;
 mod packurl;
 mod plan;

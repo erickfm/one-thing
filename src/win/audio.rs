@@ -6,7 +6,7 @@ use crate::mixer::{Mixer, StreamBuf, CHANNELS, SAMPLE_RATE};
 use crate::plan;
 use crate::util::lock;
 use crate::win::procs;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,6 +62,8 @@ pub struct Status {
     pub failed: BTreeSet<String>,
     /// Music apps playing straight into the cable, bypassing this program.
     pub on_cable: BTreeSet<String>,
+    /// Proper names for the apps listed (`chrome.exe` -> `Google Chrome`).
+    pub labels: BTreeMap<String, String>,
 }
 
 impl Status {
@@ -339,6 +341,8 @@ fn manage(shared: &Arc<Shared>) {
     // Keyed by (pid, creation time) so a reused pid counts as a new process.
     let mut captures: HashMap<(u32, u64), Capture> = HashMap::new();
     let mut retry_at: HashMap<(u32, u64), Instant> = HashMap::new();
+    // Proper app names, looked up once per exe name (None = has none).
+    let mut labels: HashMap<String, Option<String>> = HashMap::new();
     let mut logged_underruns = 0u64;
     let mut last_stats_log = Instant::now();
 
@@ -410,8 +414,21 @@ fn manage(shared: &Arc<Shared>) {
             captures.insert(*key, spawn_capture(key.0, name.clone(), shared));
         }
 
+        for pid in found.pids.iter().chain(&found.cable_pids) {
+            if let Some(p) = procs.get(pid) {
+                if !labels.contains_key(&p.name) {
+                    labels.insert(p.name.clone(), procs::description(*pid));
+                }
+            }
+        }
+
         {
             let mut status = lock(&shared.status);
+            status.labels = plan
+                .apps
+                .iter()
+                .filter_map(|name| Some((name.clone(), labels.get(name)?.clone()?)))
+                .collect();
             status.paused = paused;
             status.cable_is_default = found.cable_is_default;
             status.apps = plan.apps;

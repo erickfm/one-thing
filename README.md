@@ -64,11 +64,12 @@ audio" on both tracks, and add the music app with Streamlabs' own
 
 ## Using it
 
-Click the tray icon. Apps that are playing audio are listed; tick the ones
-that are music. The choice is remembered. You can tick more than one.
+Click the tray icon. Apps that are playing audio are listed by name; tick the
+ones that are music. The choice is remembered. You can tick more than one.
+"How to set up Streamlabs…" in the same menu shows the steps above.
 
 - **Green icon**: the mix is playing into VB-Cable and nothing is bypassing it.
-- **Red icon**: something needs attention. The second line of the menu says
+- **Red icon**: something needs attention. The top line of the menu says
   what: VB-Cable is missing or failing, Windows' output device is the cable,
   a music app is playing straight into the cable, or the mix is paused.
 

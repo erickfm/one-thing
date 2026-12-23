@@ -1,7 +1,7 @@
 //! Settings saved between runs.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -19,6 +19,9 @@ pub struct Config {
     /// Only send apps playing on Windows' default output device. Off by
     /// default: every app with audio goes to the mix, whatever it plays on.
     pub only_default_device: bool,
+    /// Proper names of apps seen so far (`chrome.exe` -> `Google Chrome`),
+    /// so a ticked app still reads well when it is not running.
+    pub labels: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -38,6 +41,7 @@ impl Default for Config {
             output_device: "CABLE Input".to_string(),
             asked_cable: false,
             only_default_device: false,
+            labels: BTreeMap::new(),
         }
     }
 }
@@ -89,6 +93,17 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("one thing")
+}
+
+/// Tidy up the description a program gives itself, or reject it. Some are
+/// empty, some are a sentence, and some are just the file name again.
+pub fn clean_label(description: &str) -> Option<String> {
+    let text = description.trim();
+    let usable = !text.is_empty()
+        && text.chars().count() <= 40
+        && !text.to_lowercase().ends_with(".exe")
+        && !text.chars().any(|c| c.is_control());
+    usable.then(|| text.to_string())
 }
 
 /// `spotify.exe` -> `Spotify`.
@@ -154,6 +169,15 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         assert!(Config::load(&path).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn labels_are_cleaned_or_rejected() {
+        assert_eq!(clean_label("  Google Chrome "), Some("Google Chrome".into()));
+        assert_eq!(clean_label(""), None);
+        assert_eq!(clean_label("game.exe"), None);
+        assert_eq!(clean_label(&"x".repeat(41)), None);
+        assert_eq!(clean_label("bad\u{7}name"), None);
     }
 
     #[test]

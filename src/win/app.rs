@@ -7,7 +7,7 @@ use crate::win::audio::{self, Output, Shared, Status};
 use crate::win::cable::InstallError;
 use crate::win::install::{self, QuitEvent};
 use crate::win::{ask_box, cable, info_box, warn_box, APP_NAME};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,61 +50,57 @@ The one thing icon turns green again when this is fixed.";
 struct View {
     status: Status,
     music: BTreeSet<String>,
+    /// Proper names remembered from earlier, for apps not running now.
+    remembered: BTreeMap<String, String>,
     autostart: bool,
     installing: bool,
 }
 
 fn icon(ok: bool) -> Icon {
-    const SIZE: i32 = 32;
-    let (r, g, b) = if ok { (30, 185, 84) } else { (200, 60, 50) };
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let (dx, dy) = (x - 16, y - 16);
-            let inside = dx * dx + dy * dy <= 15 * 15;
-            // A white "1": stem, flag and foot.
-            let stem = (15..=17).contains(&x) && (8..=23).contains(&y);
-            let flag = (y == 10 && x == 13) || (y == 9 && x == 14) || (y == 11 && x == 12) || (y == 10 && x == 14);
-            let foot = (12..=20).contains(&x) && (22..=23).contains(&y);
-            let px = ((y * SIZE + x) * 4) as usize;
-            if inside {
-                let white = stem || flag || foot;
-                rgba[px] = if white { 255 } else { r };
-                rgba[px + 1] = if white { 255 } else { g };
-                rgba[px + 2] = if white { 255 } else { b };
-                rgba[px + 3] = 255;
-            }
-        }
+    let size = crate::icon::SIZE as u32;
+    Icon::from_rgba(crate::icon::rgba(ok), size, size).expect("valid icon")
+}
+
+impl View {
+    /// What to call an app: its own proper name if known, else a tidied
+    /// file name.
+    fn label(&self, exe: &str) -> String {
+        self.status
+            .labels
+            .get(exe)
+            .or_else(|| self.remembered.get(exe))
+            .cloned()
+            .unwrap_or_else(|| display_name(exe))
     }
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).expect("valid icon")
+
+    fn labels(&self, set: &BTreeSet<String>) -> String {
+        set.iter().map(|n| self.label(n)).collect::<Vec<_>>().join(", ")
+    }
 }
 
-fn names(set: &BTreeSet<String>) -> String {
-    set.iter().map(|n| display_name(n)).collect::<Vec<_>>().join(", ")
-}
-
-/// One line saying whether the VOD mix can be trusted right now. Problems
-/// come first, most serious first.
-fn status_line(status: &Status) -> String {
+/// One line saying whether the VOD can be trusted right now. Problems come
+/// first, most serious first.
+fn status_line(view: &View) -> String {
+    let status = &view.status;
     if status.paused {
-        return "PAUSED: settings were unreadable. Re-tick music apps, then Resume".to_string();
+        return "⚠  Paused: tick your music apps again, then Resume".to_string();
     }
     match status.output {
-        Output::Missing => return "VB-Cable not found: the VOD mix is OFF".to_string(),
-        Output::Error => return "Cannot play into VB-Cable (see log): the VOD mix is OFF".to_string(),
+        Output::Missing => return "⚠  VB-Cable is not installed, so nothing reaches the VOD".to_string(),
+        Output::Error => return "⚠  Cannot play into VB-Cable (see the log)".to_string(),
         Output::Starting => return "Starting…".to_string(),
         Output::Ok => {}
     }
     if status.cable_is_default {
-        return "WARNING: Windows' output device is VB-Cable. Switch it to your headphones".to_string();
+        return "⚠  Windows is playing into VB-Cable: switch output to your headphones".to_string();
     }
     if !status.on_cable.is_empty() {
-        return format!("WARNING: {} is playing straight into VB-Cable", names(&status.on_cable));
+        return format!("⚠  {} is playing straight into VB-Cable", view.labels(&status.on_cable));
     }
     match status.captured.len() {
-        0 => "On. Nothing to send to the VOD mix right now".to_string(),
-        1 => "On. Sending 1 app to the VOD mix".to_string(),
-        n => format!("On. Sending {n} apps to the VOD mix"),
+        0 => "✓  Working: no other apps are playing".to_string(),
+        1 => "✓  Working: 1 app going to the VOD".to_string(),
+        n => format!("✓  Working: {n} apps going to the VOD"),
     }
 }
 
@@ -112,34 +108,46 @@ fn build_menu(view: &View) -> Menu {
     let status = &view.status;
     let menu = Menu::new();
     let label = |text: &str| MenuItem::new(text, false, None);
-    let _ = menu.append(&label(&format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))));
-    let _ = menu.append(&label(&status_line(status)));
+    let _ = menu.append(&label(&status_line(view)));
     if status.paused {
-        let _ = menu.append(&MenuItem::with_id("resume", "Resume VOD mix", true, None));
+        let _ = menu.append(&MenuItem::with_id("resume", "Resume", true, None));
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&label("Tick your music apps (kept out of the VOD):"));
+    let _ = menu.append(&label("Music apps (kept out of the VOD)"));
 
     let mut all: BTreeSet<String> = status.apps.clone();
     all.extend(view.music.iter().cloned());
     if all.is_empty() {
-        let _ = menu.append(&label("   (no apps are playing audio yet)"));
+        let _ = menu.append(&label("No apps are playing audio yet"));
     }
-    for name in &all {
-        let mut text = display_name(name);
-        let is_music = view.music.contains(name);
-        if status.on_cable.contains(name) {
-            text.push_str("  (playing into VB-Cable: it WILL be in the VOD)");
-        } else if !status.apps.contains(name) {
-            text.push_str("  (not playing)");
-        } else if status.skipped.contains(name) {
-            text.push_str("  (left out: it launched a music app)");
-        } else if status.under_music.contains(name) {
-            text.push_str("  (left out: started by a music app)");
-        } else if status.failed.contains(name) {
-            text.push_str("  (could not capture)");
-        }
-        let _ = menu.append(&CheckMenuItem::with_id(format!("app:{name}"), text, true, is_music, None));
+    // Listed by the name shown, not the file name.
+    let mut rows: Vec<(String, &String)> = all.iter().map(|exe| (view.label(exe), exe)).collect();
+    rows.sort_by_key(|(shown, _)| shown.to_lowercase());
+    for (shown, exe) in rows {
+        let note = if status.on_cable.contains(exe) {
+            Some("playing into VB-Cable, so it WILL be in the VOD")
+        } else if !status.apps.contains(exe) {
+            Some("not playing")
+        } else if status.skipped.contains(exe) {
+            Some("not in the VOD: it opened a music app")
+        } else if status.under_music.contains(exe) {
+            Some("not in the VOD: opened by a music app")
+        } else if status.failed.contains(exe) {
+            Some("could not be captured")
+        } else {
+            None
+        };
+        let text = match note {
+            Some(note) => format!("{shown}   ·   {note}"),
+            None => shown,
+        };
+        let _ = menu.append(&CheckMenuItem::with_id(
+            format!("app:{exe}"),
+            text,
+            true,
+            view.music.contains(exe),
+            None,
+        ));
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
@@ -147,7 +155,7 @@ fn build_menu(view: &View) -> Menu {
         let text = if view.installing { "Installing VB-Cable…" } else { "Install VB-Cable…" };
         let _ = menu.append(&MenuItem::with_id("install", text, !view.installing, None));
     }
-    let _ = menu.append(&MenuItem::with_id("help", "Streamlabs setup…", true, None));
+    let _ = menu.append(&MenuItem::with_id("help", "How to set up Streamlabs…", true, None));
     let _ = menu.append(&CheckMenuItem::with_id(
         "autostart",
         "Start with Windows",
@@ -156,15 +164,18 @@ fn build_menu(view: &View) -> Menu {
         None,
     ));
     let _ = menu.append(&MenuItem::with_id("log", "Open log", true, None));
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&label(&format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))));
     let _ = menu.append(&MenuItem::with_id("quit", "Quit", true, None));
     menu
 }
 
 fn tooltip(view: &View) -> String {
-    let music = if view.music.is_empty() { "none ticked".to_string() } else { names(&view.music) };
-    let state = if view.status.healthy() { "on" } else { "NEEDS ATTENTION" };
+    let music =
+        if view.music.is_empty() { "none ticked".to_string() } else { view.labels(&view.music) };
+    let state = if view.status.healthy() { "working" } else { "needs attention" };
     // Windows cuts tray tooltips off at 127 characters.
-    format!("{APP_NAME}: {state}. Music: {music}").chars().take(120).collect()
+    format!("{APP_NAME}: {state}\nMusic apps: {music}").chars().take(120).collect()
 }
 
 fn start_cable_install(installing: &Arc<AtomicBool>) {
@@ -244,10 +255,14 @@ pub fn run(args: &[String]) {
     let installing = Arc::new(AtomicBool::new(false));
     let make_view = |shared: &Shared, installing: &AtomicBool| {
         let status = lock(&shared.status).clone();
-        let music = lock(&shared.config).music.clone();
+        let (music, remembered) = {
+            let config = lock(&shared.config);
+            (config.music.clone(), config.labels.clone())
+        };
         View {
             status,
             music,
+            remembered,
             autostart: install::autostart_enabled(),
             installing: installing.load(Ordering::SeqCst),
         }
@@ -278,7 +293,7 @@ pub fn run(args: &[String]) {
             warn_box(
                 "one thing could not read its settings file, so it no longer knows which apps are music.\n\n\
                  The VOD mix is PAUSED so that no music can slip through. Click the tray icon, \
-                 tick your music apps again, then choose \"Resume VOD mix\".\n\n\
+                 tick your music apps again, then choose \"Resume\".\n\n\
                  The damaged file was kept as config.broken.json.",
             )
         });
@@ -309,6 +324,10 @@ pub fn run(args: &[String]) {
             if let Some(name) = id.strip_prefix("app:") {
                 let mut config = lock(&shared.config);
                 config.toggle_music(name);
+                // Remember what the app calls itself for when it is closed.
+                if let Some(label) = view.status.labels.get(name) {
+                    config.labels.insert(name.to_string(), label.clone());
+                }
                 if let Err(e) = config.save(&shared.config_path) {
                     logln!("could not save settings: {e}");
                 }
