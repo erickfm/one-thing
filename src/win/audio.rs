@@ -516,7 +516,11 @@ fn manage(shared: &Arc<Shared>) {
                 Sessions::default()
             }
         };
-        if naming_tries < 3
+        // The self-test runs without a settings file and must not have its
+        // devices changed under it.
+        let real_run = !shared.config_path.as_os_str().is_empty();
+        if real_run
+            && naming_tries < 3
             && lock(&shared.status).output == Output::Ok
             && named_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))
         {
@@ -530,7 +534,8 @@ fn manage(shared: &Arc<Shared>) {
             }
         }
         // Retried now and then, in case Windows switches it again.
-        if (found.cable_is_default || found.cable_is_default_mic)
+        if real_run
+            && (found.cable_is_default || found.cable_is_default_mic)
             && defaults_fixed_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))
         {
             defaults_fixed_at = Some(Instant::now());
