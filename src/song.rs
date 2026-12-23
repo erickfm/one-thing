@@ -14,11 +14,20 @@ pub struct Track {
 
 pub const NOTHING: &str = "No track is currently playing.";
 
+/// Does this player (as Windows names it, e.g. `Spotify.exe` or
+/// `com.squirrel.TIDAL.TIDAL`) belong to one of the ticked apps? Some apps
+/// play sound from a helper program with a longer name: TIDAL reports songs
+/// as "TIDAL" but plays them from `TIDALPlayer.exe`, so a ticked name that
+/// starts with a part of the player's name counts too.
 fn is_music_app(app: &str, music: &BTreeSet<String>) -> bool {
     let app = app.to_lowercase();
     music.iter().any(|m| {
         let stem = m.strip_suffix(".exe").unwrap_or(m);
-        !stem.is_empty() && app.contains(stem)
+        !stem.is_empty()
+            && (app.contains(stem)
+                || app
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|part| part.len() >= 4 && part != "player" && stem.starts_with(part)))
     })
 }
 
@@ -72,6 +81,16 @@ mod tests {
             track("Video", "Channel", "Chrome", true),
         ];
         assert_eq!(line(pick(&tracks, &music(&["spotify.exe"]))), NOTHING);
+    }
+
+    #[test]
+    fn a_helper_program_counts_as_its_app() {
+        let tracks = [
+            track("Video", "Channel", "Chrome", true),
+            track("Song", "Artist", "com.squirrel.TIDAL.TIDAL", true),
+        ];
+        assert_eq!(line(pick(&tracks, &music(&["tidalplayer.exe"]))), "Now playing: Song by Artist");
+        assert_eq!(line(pick(&tracks[..1], &music(&["tidalplayer.exe"]))), NOTHING);
     }
 
     #[test]
