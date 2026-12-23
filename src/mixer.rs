@@ -85,6 +85,18 @@ impl StreamBuf {
         }
     }
 
+    /// Throw away what piled up while nothing was playing the mix. Left to
+    /// the one-frame nudges, a backlog takes up to a minute to work off.
+    fn catch_up(&self) {
+        let mut inner = lock(&self.inner);
+        if inner.queue.len() > PRIME_SAMPLES {
+            let drop = inner.queue.len() - PRIME_SAMPLES;
+            inner.queue.drain(..drop);
+        }
+        // Start with the usual fade-in.
+        inner.primed = false;
+    }
+
     /// Add this stream's next samples onto `out` (whole frames). A stream
     /// that has run dry fades out, contributes silence, and waits to refill.
     pub fn mix_into(&self, out: &mut [f32]) {
@@ -193,6 +205,13 @@ impl Mixer {
         lock(&self.streams).clear();
     }
 
+    /// Call when an output starts playing the mix.
+    pub fn catch_up(&self) {
+        for stream in lock(&self.streams).iter() {
+            stream.catch_up();
+        }
+    }
+
     /// Fill `out` with the mix of all streams.
     pub fn mix(&self, out: &mut [f32]) {
         out.fill(0.0);
@@ -211,6 +230,23 @@ mod tests {
     use super::*;
 
     const BLOCK: usize = 10 * MS;
+
+    #[test]
+    fn a_backlog_from_before_the_output_started_is_dropped_at_once() {
+        let mixer = Mixer::new();
+        let stream = mixer.add();
+        // Nothing played for a while: 150 ms is waiting, under the hard limit.
+        stream.push(&vec![0.25; 150 * MS]);
+        mixer.catch_up();
+        let mut out = vec![0.0; BLOCK];
+        for _ in 0..200 {
+            mixer.mix(&mut out);
+            stream.push(&vec![0.25; BLOCK]);
+        }
+        assert_eq!(stream.stats(), Stats::default());
+        assert_eq!(stream.len(), PRIME_SAMPLES);
+        assert!(out.iter().all(|s| (s - 0.25).abs() < 1e-6));
+    }
 
     #[test]
     fn stream_waits_until_primed_then_fades_in() {

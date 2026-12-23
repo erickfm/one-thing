@@ -826,6 +826,7 @@ pub fn render_to(
     let mut samples: Vec<f32> = Vec::new();
     let mut bytes: Vec<u8> = Vec::new();
     let mut last_fill: Option<Instant> = None;
+    mixer.catch_up();
     while !should_stop() {
         event.wait_for_event(2000)?;
         let frames = client.get_available_space_in_frames()? as usize;
