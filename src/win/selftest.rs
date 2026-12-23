@@ -579,6 +579,8 @@ fn test_sound_restart(report: &mut Report) {
 
     let out_shared = Arc::new(Shared::new(Config::default(), PathBuf::new()));
     let stream = out_shared.mixer.add();
+    let out_stream = stream.clone();
+    let notes = std::cell::RefCell::new(Vec::<String>::new());
     let feed = out_shared.clone();
     let feeder = std::thread::spawn(move || {
         let (started, mut pushed) = (Instant::now(), 0u64);
@@ -596,8 +598,24 @@ fn test_sound_restart(report: &mut Report) {
 
     let measure = || {
         collector.clear();
-        let device = record_playback_device(false, Duration::from_secs(3)).unwrap_or_default();
-        (tone_level(&collector.take(), APP_FREQ, SR), tone_level(&device, OUT_FREQ, SR))
+        let recorded = record_playback_device(false, Duration::from_secs(3));
+        let app = tone_level(&collector.take(), APP_FREQ, SR);
+        let device = recorded.clone().unwrap_or_default();
+        // Slice by slice: a break in the tone would cancel out over 3 s.
+        let slices: Vec<String> = device
+            .chunks_exact(SAMPLE_RATE / 5)
+            .map(|w| format!("{:.2}", tone_level(w, OUT_FREQ, SR)))
+            .collect();
+        notes.borrow_mut().push(format!(
+            "device: whole {:.3}, 200 ms slices [{}], error {:?}, output {:?}, {:?}, {}",
+            tone_level(&device, OUT_FREQ, SR),
+            slices.join(" "),
+            recorded.err(),
+            lock(&out_shared.status).output,
+            out_stream.stats(),
+            out_shared.render_stats.summary(),
+        ));
+        (app, tone_level(&device, OUT_FREQ, SR))
     };
     std::thread::sleep(Duration::from_secs(3));
     let before = measure();
@@ -605,6 +623,11 @@ fn test_sound_restart(report: &mut Report) {
     let (stopped, began) = (service("stop"), service("start"));
     std::thread::sleep(Duration::from_secs(15));
     let after = measure();
+    std::thread::sleep(Duration::from_secs(5));
+    let _ = measure();
+    for (when, note) in ["before", "15 s after", "23 s after"].iter().zip(notes.borrow().iter()) {
+        report.line("INFO", &format!("sound restart, {when}"), note);
+    }
     let same_app = procs::snapshot().contains_key(&pid);
     let restarted = stopped.is_ok() && began.is_ok() && same_app;
     let detail = |b: f32, a: f32| {
