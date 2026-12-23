@@ -131,6 +131,20 @@ pub fn rename(id: &str, name: &str) -> windows::core::Result<()> {
     })
 }
 
+/// Set the format a device runs at (what Sound settings calls its "default
+/// format").
+pub fn set_format(id: &str, format: &wasapi::WaveFormat) -> windows::core::Result<()> {
+    const SET_DEVICE_FORMAT: usize = 6;
+    use windows::Win32::Media::Audio::WAVEFORMATEX;
+    let id = HSTRING::from(id);
+    let format: *const WAVEFORMATEX = format.as_waveformatex_ref();
+    with_policy_config(|raw, vtable| unsafe {
+        let set: unsafe extern "system" fn(*mut c_void, PCWSTR, *const WAVEFORMATEX, *const WAVEFORMATEX) -> HRESULT =
+            std::mem::transmute(*vtable.add(SET_DEVICE_FORMAT));
+        set(raw, PCWSTR(id.as_ptr()), format, format)
+    })
+}
+
 /// Show or hide a device in every list of sound devices.
 pub fn set_visible(id: &str, visible: bool) -> windows::core::Result<()> {
     let id = HSTRING::from(id);

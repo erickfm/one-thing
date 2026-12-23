@@ -11,6 +11,40 @@ use std::sync::Arc;
 use std::time::Duration;
 use wasapi::Direction;
 
+/// What format each playback device runs at, and whether VB-Cable's
+/// 16-channel device can be switched to plain stereo.
+fn probe_formats(out: &mut String) {
+    use wasapi::{DeviceEnumerator, SampleType, ShareMode, WaveFormat};
+    let describe = |device: &wasapi::Device| match device.get_iaudioclient().and_then(|c| c.get_mixformat()) {
+        Ok(f) => format!("{} ch, {} Hz, {} bit", f.get_nchannels(), f.get_samplespersec(), f.get_bitspersample()),
+        Err(e) => format!("ERROR {e}"),
+    };
+    let _ = writeln!(out, "\nplayback formats:");
+    let Ok(enumerator) = DeviceEnumerator::new() else { return };
+    let Ok(devices) = enumerator.get_device_collection(Direction::Render) else { return };
+    for device in &devices {
+        let Ok(device) = device else { continue };
+        let name = device.get_friendlyname().unwrap_or_default();
+        let _ = writeln!(out, "  {name}: {}", describe(&device));
+        for (bits, channels) in [(16, 2), (24, 2), (16, 16), (24, 16)] {
+            let format = WaveFormat::new(bits, bits, SampleType::Int, 48000, channels, None);
+            let verdict = match device.get_iaudioclient().and_then(|c| c.is_supported(&format, ShareMode::Exclusive)) {
+                Ok(_) => "yes".to_string(),
+                Err(e) => format!("no ({e})"),
+            };
+            let _ = writeln!(out, "    can run at {channels} ch {bits} bit: {verdict}");
+        }
+        if name.contains("16") {
+            let stereo = WaveFormat::new(16, 16, SampleType::Int, 48000, 2, None);
+            let result = device.get_id().map_err(|e| e.to_string()).and_then(|id| {
+                crate::win::defaults::set_format(&id, &stereo).map_err(|e| e.to_string())
+            });
+            std::thread::sleep(Duration::from_secs(2));
+            let _ = writeln!(out, "    switch to stereo: {result:?}; now {}", describe(&device));
+        }
+    }
+}
+
 pub fn run(out_path: &str) {
     let _ = wasapi::initialize_mta();
     let mut out = String::new();
@@ -24,6 +58,7 @@ pub fn run(out_path: &str) {
     };
     let _ = writeln!(out, "music apps: {:?}", config.music);
 
+    probe_formats(&mut out);
     for (label, direction) in [("playback", Direction::Render), ("recording", Direction::Capture)] {
         let _ = writeln!(out, "\n{label} devices:");
         match audio::device_names(direction) {
