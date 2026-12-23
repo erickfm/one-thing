@@ -1,0 +1,51 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # The runner has no sound hardware, so this only shows whether the
+      # Windows audio calls can be made at all. It never fails the build.
+      - name: Diagnose
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          Start-Service Audiosrv -ErrorAction SilentlyContinue
+          Start-Process -Wait -FilePath .\target\release\one-thing.exe -ArgumentList '--diagnose','diag.txt'
+          Get-Content diag.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: one-thing
+          path: target/release/one-thing.exe
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME target/release/one-thing.exe `
+            --title "one thing $env:GITHUB_REF_NAME" `
+            --notes "Download **one-thing.exe** below and run it. Windows may show a blue ""Windows protected your PC"" box because the file is not signed: click **More info**, then **Run anyway**. See the README for the Streamlabs setup."
