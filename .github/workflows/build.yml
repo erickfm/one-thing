@@ -60,6 +60,47 @@ jobs:
           "installer exit code: $($p.ExitCode)"
           Start-Sleep -Seconds 10
 
+      - name: Install Hi-Fi Cable
+        shell: pwsh
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          curl.exe -sSL --fail -A "Mozilla/5.0" -o hifi.zip https://download.vb-audio.com/Download_CABLE/HiFiCableAsioBridgeSetup_v1007.zip
+          Expand-Archive hifi.zip hifi
+          $sig = Get-AuthenticodeSignature hifi\HiFiCableAsioBridgeSetup.exe
+          "installer signature: $($sig.Status) | $($sig.SignerCertificate.Subject)"
+          $began = Get-Date
+          # First go: it stops at Windows' "trust this publisher?" window.
+          # Find the driver it unpacked and trust its publisher, as a person
+          # would by clicking Install.
+          $p = Start-Process -FilePath hifi\HiFiCableAsioBridgeSetup.exe -ArgumentList '-i','-h' -PassThru
+          if (-not $p.WaitForExit(40000)) {
+            "stopped at:"; Get-Process | Where-Object MainWindowTitle | ForEach-Object { "  $($_.Name): $($_.MainWindowTitle)" }
+            $roots = $env:TEMP, 'C:\Windows\Temp', 'C:\Program Files', 'C:\Program Files (x86)', 'C:\ProgramData', 'C:\Windows\System32\DriverStore', 'C:\Windows\INF'
+            $cats = Get-ChildItem $roots -Recurse -Include *.cat,*.inf,*.sys -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $began.AddYears(-20) -and ($_.CreationTime -gt $began.AddMinutes(-1)) }
+            "files unpacked:"; $cats | ForEach-Object { "  $($_.FullName)" }
+            foreach ($cat in ($cats | Where-Object Extension -eq '.cat')) {
+              $c = (Get-AuthenticodeSignature $cat.FullName).SignerCertificate
+              if ($c) {
+                "  $($cat.Name) signed by: $($c.Subject) until $($c.NotAfter)"
+                Export-Certificate -Cert $c -FilePath hificat.cer | Out-Null
+                Import-Certificate -FilePath hificat.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+              }
+            }
+            Get-Process rundll32 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 3
+            if (-not $p.HasExited) { $p.Kill() }
+            Start-Sleep -Seconds 3
+            $p = Start-Process -FilePath hifi\HiFiCableAsioBridgeSetup.exe -ArgumentList '-i','-h' -PassThru
+            if (-not $p.WaitForExit(120000)) {
+              "second go also stopped at:"; Get-Process | Where-Object MainWindowTitle | ForEach-Object { "  $($_.Name): $($_.MainWindowTitle)" }
+              $p.Kill()
+            } else { "second go exit code: $($p.ExitCode)" }
+          } else { "installer exit code: $($p.ExitCode)" }
+          Start-Sleep -Seconds 10
+          Get-PnpDevice -FriendlyName '*Hi-Fi*' -ErrorAction SilentlyContinue | Format-Table Status, Present, Class, FriendlyName -AutoSize | Out-String
+          Get-ChildItem 'C:\Program Files*\VB' -Recurse -ErrorAction SilentlyContinue | ForEach-Object { "  $($_.FullName)" }
+
       - name: Diagnose
         shell: pwsh
         timeout-minutes: 2
