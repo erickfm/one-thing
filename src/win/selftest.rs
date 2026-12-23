@@ -207,7 +207,9 @@ fn test_cable_round_trip(report: &mut Report) {
     let level = tone_level(&samples, FREQ, SR);
     // The tone should be steady: compare 100 ms slices.
     let window = SAMPLE_RATE / 10;
-    let levels: Vec<f32> = samples.chunks_exact(window).map(|w| tone_level(w, FREQ, SR)).collect();
+    // The first 200 ms are left out: a recording takes a moment to settle.
+    let levels: Vec<f32> =
+        samples.chunks_exact(window).skip(2).map(|w| tone_level(w, FREQ, SR)).collect();
     let weakest = levels.iter().copied().fold(f32::MAX, f32::min);
     let weak: Vec<String> = levels
         .iter()
@@ -318,39 +320,39 @@ fn test_music_exclusion(report: &mut Report) {
 
 /// 4. What exactly does "a process and everything it started" cover?
 /// Each case plays a tone from a process related to this one in a different
-/// way and listens to this process's tree. Reported for information; the
-/// direct child that already exists is the one case that must work.
+/// way and listens to this process's capture. The capture rules in plan.rs
+/// depend on every one of these answers, so a change in any of them fails.
 fn test_tree_semantics(report: &mut Report) {
     const FREQ: f32 = 660.0;
     let Ok(exe) = std::env::current_exe() else { return };
     let me = std::process::id();
     let freq = FREQ.to_string();
 
-    // (description, arguments, started before the capture?, must be heard?)
+    // (description, arguments, started before the capture?, expected heard?)
     let cases: [(&str, [&str; 4], bool, bool); 5] = [
-        ("a child started before the capture", ["--tone", "4", &freq, "0"], true, true),
-        ("a child started during the capture", ["--tone", "4", &freq, "0"], false, false),
+        ("includes a child started before the capture", ["--tone", "4", &freq, "0"], true, true),
+        ("includes a child started during the capture", ["--tone", "4", &freq, "0"], false, true),
         (
-            "a grandchild (parent still running) started before the capture",
+            "excludes a grandchild (parent still running) started before the capture",
             ["--tone-orphan", "4", &freq, "4.5"],
             true,
             false,
         ),
         (
-            "a grandchild (parent still running) started during the capture",
+            "excludes a grandchild (parent still running) started during the capture",
             ["--tone-orphan", "4", &freq, "4.5"],
             false,
             false,
         ),
         (
-            "a grandchild whose parent exited, started before the capture",
+            "excludes a grandchild whose parent exited",
             ["--tone-orphan", "4", &freq, "0"],
             true,
             false,
         ),
     ];
 
-    for (what, args, before, required) in cases {
+    for (what, args, before, expect_heard) in cases {
         let spawn = || std::process::Command::new(&exe).args(args).spawn();
         let heard: Result<f32, String> = if before {
             match spawn() {
@@ -385,20 +387,13 @@ fn test_tree_semantics(report: &mut Report) {
         // Let the tone and any lingering parent finish before the next case.
         std::thread::sleep(Duration::from_secs(3));
 
-        let name = format!("tree capture includes {what}");
+        let name = format!("capturing a process {what}");
         match heard {
-            Ok(level) if required => report.check(&name, level > HEARD, &format!("tone level {level:.3}")),
             Ok(level) => {
-                let answer = if level > HEARD {
-                    "YES"
-                } else if level < SILENT {
-                    "NO"
-                } else {
-                    "UNCLEAR"
-                };
-                report.line("INFO", &name, &format!("{answer} (tone level {level:.4})"));
+                let ok = if expect_heard { level > HEARD } else { level < SILENT };
+                report.check(&name, ok, &format!("tone level {level:.4}"));
             }
-            Err(e) => report.line(if required { "FAIL" } else { "INFO" }, &name, &format!("could not test: {e}")),
+            Err(e) => report.line("FAIL", &name, &format!("could not test: {e}")),
         }
     }
 }

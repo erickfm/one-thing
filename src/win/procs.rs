@@ -48,7 +48,7 @@ pub fn snapshot() -> HashMap<u32, Proc> {
             if pid != 0 {
                 out.insert(
                     pid,
-                    Proc { pid, ppid: entry.th32ParentProcessID, name, created: created(pid), alive: true },
+                    Proc { pid, ppid: entry.th32ParentProcessID, name, created: created(pid) },
                 );
             }
             more = Process32NextW(snap, &mut entry).is_ok();

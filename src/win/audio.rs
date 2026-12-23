@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::logln;
 use crate::mixer::{Mixer, StreamBuf, CHANNELS, SAMPLE_RATE};
-use crate::plan::{self, History};
+use crate::plan;
 use crate::util::lock;
 use crate::win::procs;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -336,7 +336,6 @@ fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>) -> Capture {
 /// Keeps the set of captures matching the plan, until quit.
 fn manage(shared: &Arc<Shared>) {
     let self_pid = std::process::id();
-    let mut history = History::default();
     // Keyed by (pid, creation time) so a reused pid counts as a new process.
     let mut captures: HashMap<(u32, u64), Capture> = HashMap::new();
     let mut retry_at: HashMap<(u32, u64), Instant> = HashMap::new();
@@ -354,7 +353,7 @@ fn manage(shared: &Arc<Shared>) {
             )
         };
         let paused = shared.paused.load(Ordering::Relaxed);
-        let procs = history.merge(procs::snapshot());
+        let procs = procs::snapshot();
         let found = match sessions(&prefix, only_default) {
             Ok(s) => s,
             Err(e) => {

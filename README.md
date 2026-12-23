@@ -82,7 +82,7 @@ Things to know:
   send only apps playing on the default device, set `"only_default_device":
   true` in the settings file.
 - **An app that launched a music app is left out too.** Windows can only
-  capture "an app and everything it started", so one thing drops the
+  capture "an app together with whatever it started", so one thing drops the
   launcher rather than risk capturing the music. The same goes for an app
   that a music app started. The menu says when either happens. Start the
   music app from the Start menu to avoid it.
@@ -131,8 +131,8 @@ installed apps list.
 
 ## How it works
 
-Windows can capture the audio of one process and its children ("process
-loopback"). One thing lists every process with an audio session, drops the
+Windows can capture the audio of one process and the processes it started
+directly ("process loopback"). One thing lists every process with an audio session, drops the
 music apps, the streaming app and itself, captures each remaining app, mixes
 them at 48 kHz stereo, and plays the mix into VB-Cable. Music apps are never
 captured in the first place, so a music app restarting does not put it in the
@@ -148,7 +148,9 @@ Windows audio that:
 - a tone sent through the mixer arrives on "CABLE Output" at the right level
   with no dropouts;
 - another app's tone is captured and reaches the mix;
-- the same app, once ticked as music, is silent in the mix.
+- the same app, once ticked as music, is silent in the mix;
+- Windows' per-app capture covers an app and the processes it started
+  directly, and nothing deeper, which is what the capture rules assume.
 
 That machine has no game, encoder or streaming app running, so it does not
 show how the audio holds up under load.

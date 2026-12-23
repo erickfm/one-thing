@@ -1,8 +1,14 @@
 //! Decides which processes to capture.
 //!
-//! Windows can only capture "this process and everything it launched". So the
-//! rule that keeps music out is: never capture a process tree that contains a
-//! music app, even if that costs the audio of the app that launched it.
+//! Measured on Windows (see the self-test): capturing a process covers that
+//! process and the processes it started directly, including ones started
+//! after the capture began. It does NOT cover anything those children start.
+//!
+//! So each capture target covers itself and its direct children, and the
+//! rules here are:
+//! * never pick a target that is a music app or has a music app as a direct
+//!   child, even if that costs the target's own audio;
+//! * make sure every other app with audio is covered exactly once.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -14,14 +20,11 @@ pub struct Proc {
     pub name: String,
     /// Creation time; 0 when it could not be read.
     pub created: u64,
-    /// False for a process that has exited but is remembered so that its
-    /// children can still be traced back to whatever started it.
-    pub alive: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
-    /// Root process ids to capture (each one including its children).
+    /// Processes to capture (each one covering its direct children too).
     pub capture: BTreeSet<u32>,
     /// Apps that are playing audio, for the menu (lower-case exe names).
     pub apps: BTreeSet<String>,
@@ -35,7 +38,7 @@ const MAX_DEPTH: usize = 64;
 
 /// The parent of `pid`, if it is still alive and really is the parent. Windows
 /// reuses process ids, so a "parent" created after its child is an impostor.
-fn parent<'a>(procs: &'a HashMap<u32, Proc>, pid: u32) -> Option<&'a Proc> {
+fn parent(procs: &HashMap<u32, Proc>, pid: u32) -> Option<&Proc> {
     let me = procs.get(&pid)?;
     if me.ppid == 0 || me.ppid == pid {
         return None;
@@ -61,73 +64,6 @@ pub fn ancestors(procs: &HashMap<u32, Proc>, pid: u32) -> Vec<u32> {
     chain
 }
 
-/// The top of the run of same-named processes above `pid`. Browsers and
-/// Electron apps play audio from a helper process; capturing from the top
-/// process covers every helper, including ones started later.
-fn app_root(procs: &HashMap<u32, Proc>, pid: u32) -> u32 {
-    let Some(me) = procs.get(&pid) else { return pid };
-    let mut root = pid;
-    for a in ancestors(procs, pid) {
-        // Only a running process can be captured.
-        if procs[&a].name == me.name && procs[&a].alive {
-            root = a;
-        } else {
-            break;
-        }
-    }
-    root
-}
-
-/// Remembers processes that have exited, for as long as something they
-/// started is still running. Without this, an app started through a
-/// short-lived helper (an updater, say) could not be traced back to whatever
-/// launched the helper.
-#[derive(Default)]
-pub struct History {
-    prev: HashMap<u32, Proc>,
-    dead: HashMap<u32, Proc>,
-}
-
-const MAX_REMEMBERED: usize = 4096;
-
-impl History {
-    /// Take the current list of running processes and return it with the
-    /// remembered dead ones added (marked `alive: false`).
-    pub fn merge(&mut self, live: HashMap<u32, Proc>) -> HashMap<u32, Proc> {
-        for (pid, p) in self.prev.drain() {
-            if !live.contains_key(&pid) {
-                self.dead.insert(pid, Proc { alive: false, ..p });
-            }
-        }
-        // A pid now in use by a running process is no longer the dead one.
-        self.dead.retain(|pid, _| !live.contains_key(pid));
-        // Forget the dead that nothing descends from any more.
-        let is_parent_of = |d: &Proc, x: &Proc| {
-            x.ppid == d.pid && (x.created == 0 || d.created == 0 || d.created <= x.created)
-        };
-        // Repeat until stable so a whole dead branch goes at once.
-        loop {
-            let keep: Vec<u32> = self
-                .dead
-                .values()
-                .filter(|d| live.values().chain(self.dead.values()).any(|x| is_parent_of(d, x)))
-                .map(|d| d.pid)
-                .collect();
-            if keep.len() == self.dead.len() {
-                break;
-            }
-            self.dead.retain(|pid, _| keep.contains(pid));
-        }
-        if self.dead.len() > MAX_REMEMBERED {
-            self.dead.clear();
-        }
-        self.prev = live.clone();
-        let mut table = live;
-        table.extend(self.dead.iter().map(|(pid, p)| (*pid, p.clone())));
-        table
-    }
-}
-
 /// Work out what to capture.
 ///
 /// * `session_pids`: processes that currently have an audio session.
@@ -141,56 +77,85 @@ pub fn plan(
     ignore: &HashSet<String>,
     self_pid: u32,
 ) -> Plan {
-    let banned = |p: &Proc| p.pid == self_pid || music.contains(&p.name) || ignore.contains(&p.name);
+    let hidden = |p: &Proc| p.pid == self_pid || ignore.contains(&p.name);
+    let is_music = |p: &Proc| music.contains(&p.name);
 
-    // Every ancestor of a banned process is "tainted": capturing its tree
-    // would capture the banned process too.
+    // A process must not be captured if it has a direct child that must stay
+    // out: that child would come along with it.
     let mut tainted: HashSet<u32> = HashSet::new();
-    for p in procs.values().filter(|p| banned(p)) {
-        tainted.extend(ancestors(procs, p.pid));
+    for p in procs.values().filter(|p| hidden(p) || is_music(p)) {
+        if let Some(parent) = parent(procs, p.pid) {
+            tainted.insert(parent.pid);
+        }
     }
 
-    let mut out = Plan::default();
-    let mut roots: BTreeSet<u32> = BTreeSet::new();
+    let has_session: HashSet<u32> = session_pids.iter().copied().collect();
+    // Shallowest first, so a parent is settled before its children.
+    let mut order: Vec<(usize, u32)> = has_session
+        .iter()
+        .filter(|pid| procs.contains_key(pid))
+        .map(|&pid| (ancestors(procs, pid).len(), pid))
+        .collect();
+    order.sort_unstable();
 
-    for &pid in session_pids {
-        let Some(p) = procs.get(&pid) else { continue };
-        if pid == self_pid || !p.alive {
-            continue;
-        }
+    let mut out = Plan::default();
+    for (_, pid) in order {
+        let p = &procs[&pid];
         let chain = ancestors(procs, pid);
-        let hidden = |q: &Proc| q.pid == self_pid || ignore.contains(&q.name);
+        // The streaming app, this program, and anything they started are
+        // neither captured nor listed.
         if hidden(p) || chain.iter().any(|a| hidden(&procs[a])) {
             continue;
         }
         out.apps.insert(p.name.clone());
-        if banned(p) {
+        if is_music(p) {
             continue;
         }
-        if chain.iter().any(|a| banned(&procs[a])) {
+        // Anything a music app started counts as that music app.
+        if chain.iter().any(|a| is_music(&procs[a])) {
             out.under_music.insert(p.name.clone());
             continue;
         }
-        let root = app_root(procs, pid);
-        if tainted.contains(&root) {
-            // Fall back to the process itself if that is safe.
-            if tainted.contains(&pid) {
-                out.skipped.insert(p.name.clone());
-            } else {
-                roots.insert(pid);
-            }
-        } else {
-            roots.insert(root);
-        }
-    }
 
-    // Drop roots already covered by another root above them.
-    for &r in &roots {
-        if !ancestors(procs, r).iter().any(|a| roots.contains(a)) {
-            out.capture.insert(r);
+        let parent_pid = parent(procs, pid).map(|q| q.pid);
+        let covered = out.capture.contains(&pid)
+            || parent_pid.is_some_and(|q| out.capture.contains(&q));
+        if covered {
+            continue;
+        }
+
+        // Prefer capturing from a same-named parent: browsers and similar
+        // apps play audio from a helper process, and capturing the parent
+        // also covers sibling helpers and a helper that restarts. Not if that
+        // would capture something twice: the parent's own audio (already
+        // captured through its parent) or a sibling that is already a target.
+        let via_parent = parent(procs, pid).filter(|q| {
+            q.name == p.name
+                && !tainted.contains(&q.pid)
+                && !(has_session.contains(&q.pid)
+                    && parent(procs, q.pid).is_some_and(|g| out.capture.contains(&g.pid)))
+                && !out
+                    .capture
+                    .iter()
+                    .any(|t| parent(procs, *t).is_some_and(|x| x.pid == q.pid))
+        });
+        if let Some(q) = via_parent {
+            out.capture.insert(q.pid);
+        } else if !tainted.contains(&pid) {
+            out.capture.insert(pid);
+        } else {
+            out.skipped.insert(p.name.clone());
         }
     }
     out
+}
+
+/// How many capture targets cover `pid`, for checking a plan.
+#[cfg(test)]
+fn covered_by(procs: &HashMap<u32, Proc>, targets: &BTreeSet<u32>, pid: u32) -> usize {
+    let own = targets.contains(&pid) as usize;
+    let via_parent = parent(procs, pid).is_some_and(|q| targets.contains(&q.pid)) as usize;
+    own + via_parent
 }
 
 #[cfg(test)]
@@ -200,7 +165,7 @@ mod tests {
     fn table(rows: &[(u32, u32, &str)]) -> HashMap<u32, Proc> {
         rows.iter()
             .map(|&(pid, ppid, name)| {
-                (pid, Proc { pid, ppid, name: name.to_string(), created: pid as u64, alive: true })
+                (pid, Proc { pid, ppid, name: name.to_string(), created: pid as u64 })
             })
             .collect()
     }
@@ -210,6 +175,20 @@ mod tests {
     }
 
     const SELF: u32 = 9000;
+
+    /// Every listed pid is captured exactly once.
+    fn assert_once(procs: &HashMap<u32, Proc>, p: &Plan, pids: &[u32]) {
+        for &pid in pids {
+            assert_eq!(covered_by(procs, &p.capture, pid), 1, "pid {pid} with {:?}", p.capture);
+        }
+    }
+
+    /// None of the listed pids is captured at all.
+    fn assert_never(procs: &HashMap<u32, Proc>, p: &Plan, pids: &[u32]) {
+        for &pid in pids {
+            assert_eq!(covered_by(procs, &p.capture, pid), 0, "pid {pid} with {:?}", p.capture);
+        }
+    }
 
     #[test]
     fn captures_ordinary_apps_and_skips_music() {
@@ -222,6 +201,7 @@ mod tests {
         ]);
         let p = plan(&procs, &[10, 21, 30], &set(&["spotify.exe"]), &set(&[]), SELF);
         assert_eq!(p.capture, BTreeSet::from([10, 30]));
+        assert_never(&procs, &p, &[20, 21]);
         assert_eq!(
             p.apps,
             BTreeSet::from(["game.exe".into(), "spotify.exe".into(), "discord.exe".into()])
@@ -230,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn captures_from_top_of_same_named_run() {
+    fn helper_processes_are_captured_through_their_same_named_parent() {
         let procs = table(&[
             (1, 0, "explorer.exe"),
             (40, 1, "chrome.exe"),
@@ -239,6 +219,51 @@ mod tests {
         ]);
         let p = plan(&procs, &[41, 42], &set(&[]), &set(&[]), SELF);
         assert_eq!(p.capture, BTreeSet::from([40]));
+        assert_once(&procs, &p, &[41, 42]);
+    }
+
+    #[test]
+    fn a_capture_does_not_reach_grandchildren() {
+        // steam.exe -> steamwebhelper.exe -> steamwebhelper.exe (audio).
+        // Capturing steam.exe would not include the grandchild.
+        let procs = table(&[
+            (50, 0, "steam.exe"),
+            (51, 50, "steamwebhelper.exe"),
+            (52, 51, "steamwebhelper.exe"),
+        ]);
+        let p = plan(&procs, &[50, 52], &set(&[]), &set(&[]), SELF);
+        assert_once(&procs, &p, &[50, 52]);
+        assert_eq!(p.capture, BTreeSet::from([50, 51]));
+    }
+
+    #[test]
+    fn a_chain_with_audio_at_every_level_is_covered_once_each() {
+        let procs = table(&[(60, 0, "app.exe"), (61, 60, "app.exe"), (62, 61, "app.exe")]);
+        let p = plan(&procs, &[60, 61, 62], &set(&[]), &set(&[]), SELF);
+        assert_once(&procs, &p, &[60, 61, 62]);
+    }
+
+    #[test]
+    fn sibling_already_captured_is_not_captured_again_through_the_parent() {
+        // c.exe -> b.exe (audio) and c.exe -> c.exe (audio).
+        let procs = table(&[(1, 0, "c.exe"), (2, 1, "b.exe"), (3, 1, "c.exe")]);
+        let p = plan(&procs, &[2, 3], &set(&[]), &set(&[]), SELF);
+        assert_once(&procs, &p, &[2, 3]);
+    }
+
+    #[test]
+    fn child_app_is_covered_by_its_launcher_when_both_play() {
+        let procs = table(&[(90, 0, "steam.exe"), (91, 90, "game.exe")]);
+        let p = plan(&procs, &[90, 91], &set(&[]), &set(&[]), SELF);
+        assert_eq!(p.capture, BTreeSet::from([90]));
+        assert_once(&procs, &p, &[90, 91]);
+    }
+
+    #[test]
+    fn child_app_is_captured_itself_when_its_launcher_is_silent() {
+        let procs = table(&[(90, 0, "steam.exe"), (91, 90, "game.exe")]);
+        let p = plan(&procs, &[91], &set(&[]), &set(&[]), SELF);
+        assert_eq!(p.capture, BTreeSet::from([91]));
     }
 
     #[test]
@@ -246,6 +271,19 @@ mod tests {
         let procs = table(&[(50, 0, "tidal.exe"), (51, 50, "tidalplayer.exe")]);
         let p = plan(&procs, &[51], &set(&["tidal.exe"]), &set(&[]), SELF);
         assert!(p.capture.is_empty());
+        assert_eq!(p.under_music, BTreeSet::from(["tidalplayer.exe".into()]));
+    }
+
+    #[test]
+    fn deep_descendant_of_a_music_app_is_excluded() {
+        let procs = table(&[
+            (150, 0, "chrome.exe"),
+            (151, 150, "chrome.exe"),
+            (152, 151, "helper.exe"),
+        ]);
+        let p = plan(&procs, &[152], &set(&["chrome.exe"]), &set(&[]), SELF);
+        assert!(p.capture.is_empty());
+        assert_eq!(p.under_music, BTreeSet::from(["helper.exe".into()]));
     }
 
     #[test]
@@ -269,7 +307,21 @@ mod tests {
     }
 
     #[test]
-    fn child_under_tainted_same_named_root_is_captured_alone() {
+    fn launcher_two_levels_above_a_music_app_is_fine() {
+        // launcher.exe -> updater.exe -> tidal.exe: capturing launcher.exe
+        // reaches updater.exe but not tidal.exe.
+        let procs = table(&[
+            (160, 0, "launcher.exe"),
+            (161, 160, "updater.exe"),
+            (162, 161, "tidal.exe"),
+        ]);
+        let p = plan(&procs, &[160, 162], &set(&["tidal.exe"]), &set(&[]), SELF);
+        assert_eq!(p.capture, BTreeSet::from([160]));
+        assert_never(&procs, &p, &[162]);
+    }
+
+    #[test]
+    fn helper_is_captured_alone_when_its_parent_also_launched_music() {
         // launcher.exe -> launcher.exe (audio) and launcher.exe -> spotify.exe
         let procs = table(&[
             (80, 0, "launcher.exe"),
@@ -278,36 +330,34 @@ mod tests {
         ]);
         let p = plan(&procs, &[81], &set(&["spotify.exe"]), &set(&[]), SELF);
         assert_eq!(p.capture, BTreeSet::from([81]));
+        assert_never(&procs, &p, &[82]);
     }
 
     #[test]
-    fn nested_apps_are_captured_once() {
-        let procs = table(&[(90, 0, "steam.exe"), (91, 90, "game.exe")]);
-        let p = plan(&procs, &[90, 91], &set(&[]), &set(&[]), SELF);
-        assert_eq!(p.capture, BTreeSet::from([90]));
-    }
-
-    #[test]
-    fn ignored_apps_and_self_are_hidden() {
+    fn ignored_apps_and_self_are_hidden_and_never_covered() {
         let procs = table(&[
             (100, 0, "streamlabs obs.exe"),
             (101, 100, "obs64.exe"),
-            (SELF, 0, "one-thing.exe"),
-            (110, 0, "game.exe"),
+            (1, 0, "explorer.exe"),
+            (SELF, 1, "one-thing.exe"),
+            (110, 1, "game.exe"),
         ]);
         let p = plan(
             &procs,
-            &[100, 101, SELF, 110],
+            &[100, 101, SELF, 110, 1],
             &set(&[]),
             &set(&["streamlabs obs.exe"]),
             SELF,
         );
         assert_eq!(p.capture, BTreeSet::from([110]));
-        assert_eq!(p.apps, BTreeSet::from(["game.exe".into()]));
+        assert_never(&procs, &p, &[100, 101, SELF]);
+        assert_eq!(p.apps, BTreeSet::from(["game.exe".into(), "explorer.exe".into()]));
+        // explorer.exe started this program, so capturing it would capture us.
+        assert_eq!(p.skipped, BTreeSet::from(["explorer.exe".into()]));
     }
 
     #[test]
-    fn reused_parent_pid_is_not_an_ancestor() {
+    fn reused_parent_pid_is_not_a_parent() {
         // 120's recorded parent id is 500, but the process now holding 500 was
         // created later, so it is unrelated.
         let mut procs = table(&[(120, 500, "game.exe"), (500, 0, "spotify.exe")]);
@@ -329,76 +379,48 @@ mod tests {
     }
 
     #[test]
-    fn app_started_by_a_music_app_is_reported() {
-        let procs = table(&[(150, 0, "chrome.exe"), (151, 150, "helper.exe")]);
-        let p = plan(&procs, &[151], &set(&["chrome.exe"]), &set(&[]), SELF);
-        assert!(p.capture.is_empty());
-        assert_eq!(p.under_music, BTreeSet::from(["helper.exe".into()]));
-    }
-
-    #[test]
-    fn remembered_dead_parent_still_links_music_to_its_launcher() {
-        // launcher.exe -> update.exe (exited, remembered) -> tidal.exe
-        let mut procs = table(&[
-            (160, 0, "launcher.exe"),
-            (161, 160, "update.exe"),
-            (162, 161, "tidal.exe"),
-        ]);
-        procs.get_mut(&161).unwrap().alive = false;
-        let p = plan(&procs, &[160, 162], &set(&["tidal.exe"]), &set(&[]), SELF);
-        assert!(p.capture.is_empty(), "launcher's tree contains the music app");
-        assert_eq!(p.skipped, BTreeSet::from(["launcher.exe".into()]));
-    }
-
-    #[test]
-    fn dead_same_named_root_is_never_the_capture_target() {
-        let mut procs = table(&[(170, 0, "chrome.exe"), (171, 170, "chrome.exe")]);
-        procs.get_mut(&170).unwrap().alive = false;
-        let p = plan(&procs, &[171, 170], &set(&[]), &set(&[]), SELF);
-        assert_eq!(p.capture, BTreeSet::from([171]));
-    }
-
-    #[test]
-    fn history_remembers_dead_parents_only_while_needed() {
-        let mut h = History::default();
-        let all = table(&[(1, 0, "launcher.exe"), (2, 1, "update.exe"), (3, 2, "tidal.exe")]);
-        assert_eq!(h.merge(all.clone()).len(), 3);
-
-        // update.exe exits: still remembered, as dead, because tidal lives.
-        let mut live = all.clone();
-        live.remove(&2);
-        let merged = h.merge(live.clone());
-        assert!(!merged[&2].alive);
-        assert_eq!(ancestors(&merged, 3), vec![2, 1]);
-        // ...and stays remembered on later passes.
-        assert!(h.merge(live.clone()).contains_key(&2));
-
-        // tidal exits too: nothing descends from update.exe, so forget it.
-        live.remove(&3);
-        let merged = h.merge(live.clone());
-        assert!(!merged.contains_key(&2));
-        assert!(!h.merge(live).contains_key(&3));
-    }
-
-    #[test]
-    fn history_drops_a_dead_process_whose_pid_is_reused() {
-        let mut h = History::default();
-        let all = table(&[(2, 0, "update.exe"), (3, 2, "tidal.exe")]);
-        h.merge(all.clone());
-        let mut live = all.clone();
-        live.remove(&2);
-        h.merge(live.clone());
-        live.insert(2, Proc { pid: 2, ppid: 0, name: "new.exe".into(), created: 99, alive: true });
-        let merged = h.merge(live);
-        assert!(merged[&2].alive);
-        assert_eq!(merged[&2].name, "new.exe");
-        assert!(ancestors(&merged, 3).is_empty(), "the newcomer is not tidal's parent");
-    }
-
-    #[test]
     fn dead_session_pids_are_ignored() {
         let procs = table(&[(140, 0, "game.exe")]);
         let p = plan(&procs, &[140, 999], &set(&[]), &set(&[]), SELF);
         assert_eq!(p.capture, BTreeSet::from([140]));
+    }
+
+    /// Random process tables: music is never covered, and everything else
+    /// with audio is covered exactly once unless it was reported as skipped.
+    #[test]
+    fn random_tables_never_cover_music_and_never_double_cover() {
+        let names = ["a.exe", "b.exe", "music.exe", "c.exe"];
+        let mut seed = 12345u64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..3000 {
+            let count = 2 + next(9) as u32;
+            let rows: Vec<(u32, u32, &str)> = (1..=count)
+                .map(|pid| (pid, next(pid as u64) as u32, names[next(4) as usize]))
+                .collect();
+            let procs = table(&rows);
+            let sessions: Vec<u32> = (1..=count).filter(|_| next(2) == 0).collect();
+            let music = set(&["music.exe"]);
+            let p = plan(&procs, &sessions, &music, &set(&[]), SELF);
+
+            for &pid in &sessions {
+                let chain: Vec<u32> = std::iter::once(pid).chain(ancestors(&procs, pid)).collect();
+                let is_music = chain.iter().any(|a| procs[a].name == "music.exe");
+                let n = covered_by(&procs, &p.capture, pid);
+                if is_music {
+                    assert_eq!(n, 0, "music pid {pid} covered: {rows:?} {sessions:?} {p:?}");
+                } else if p.skipped.contains(&procs[&pid].name) {
+                    assert!(n <= 1, "pid {pid} doubled: {rows:?} {sessions:?} {p:?}");
+                } else {
+                    assert_eq!(n, 1, "pid {pid} covered {n}x: {rows:?} {sessions:?} {p:?}");
+                }
+            }
+            // No music process is reachable from any target, session or not.
+            for proc in procs.values().filter(|q| q.name == "music.exe") {
+                assert_eq!(covered_by(&procs, &p.capture, proc.pid), 0, "{rows:?} {p:?}");
+            }
+        }
     }
 }
