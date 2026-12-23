@@ -34,8 +34,10 @@ about how your apps play sound is changed.
 4. When it says it is ready, click the round icon next to the clock (it may be
    behind the **^** arrow). Your microphone and headphones work as before.
 
-To update, download the new exe and run it; it replaces the running copy and
-keeps your settings.
+To update, choose **Check for updates** in the tray menu (it reads **Update
+to …** when a newer version is out). It downloads the new version, checks it
+against the checksum published with the release, and swaps itself over; your
+settings are kept. Running a newly downloaded exe by hand does the same.
 
 Requires Windows 10 version 2004 or later. Windows 11 24H2 or later is
 recommended, because earlier versions have a Windows bug that can make
