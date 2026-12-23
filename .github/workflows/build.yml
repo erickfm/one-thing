@@ -125,7 +125,7 @@ jobs:
             Set-ItemProperty -Path "$key\NonPackaged" -Name Value -Value Allow
           }
           Copy-Item one-thing.exe tonegen.exe
-          Start-Process -FilePath .\tonegen.exe -ArgumentList '--tone','180','440'
+          Start-Process -FilePath .\tonegen.exe -ArgumentList '--tone','400','440'
           Start-Sleep -Seconds 3
           $p = Start-Process -FilePath .\one-thing.exe -ArgumentList '--selftest','selftest.txt' -PassThru
           if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "self-test did not finish" }

@@ -36,8 +36,22 @@ fn sine(freq: f32, start_frame: u64, frames: usize) -> Vec<f32> {
     out
 }
 
-/// `--tone <seconds> [freq]`: play a tone on the default playback device.
+/// `--tone <seconds> [freq]`: play a tone on the default playback device,
+/// reconnecting as a real player would if the sound service goes away.
 pub fn play_tone(secs: f32, freq: f32) -> audio::Res<()> {
+    let started = Instant::now();
+    loop {
+        let left = secs - started.elapsed().as_secs_f32();
+        if left <= 0.0 {
+            return Ok(());
+        }
+        if play_tone_once(left, freq).is_err() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+fn play_tone_once(secs: f32, freq: f32) -> audio::Res<()> {
     let _ = initialize_mta();
     let device = DeviceEnumerator::new()?.get_default_device(Direction::Render)?;
     let mut client = device.get_iaudioclient()?;
@@ -544,6 +558,68 @@ fn test_tree_semantics(report: &mut Report) {
     }
 }
 
+/// Restart Windows' sound service under a running capture and output, as
+/// happens around sleep and driver changes. Both must come back unaided.
+fn test_sound_restart(report: &mut Report) {
+    const APP: &str = "captured app is heard again after a sound restart";
+    const OUT: &str = "output plays again after a sound restart";
+    const APP_FREQ: f32 = 440.0;
+    const OUT_FREQ: f32 = 1000.0;
+    let table = procs::snapshot();
+    let Some(pid) = table.values().find(|p| p.name == "tonegen.exe").map(|p| p.pid) else {
+        report.line("FAIL", APP, "tonegen.exe is not running");
+        return;
+    };
+    let config = Config { output_device: "(self-test: none)".into(), ..Config::default() };
+    let shared = Arc::new(Shared::new(config, PathBuf::new()));
+    let manager_shared = shared.clone();
+    let manager = std::thread::spawn(move || audio::manager_loop(manager_shared));
+    let collector = Collector::default();
+    let output = spawn_fake_output(shared.clone(), collector.clone(), Collector::default());
+
+    let out_shared = Arc::new(Shared::new(Config::default(), PathBuf::new()));
+    let stream = out_shared.mixer.add();
+    let feed = out_shared.clone();
+    let feeder = std::thread::spawn(move || {
+        let (started, mut pushed) = (Instant::now(), 0u64);
+        while !feed.quit.load(Ordering::Relaxed) {
+            let due = (started.elapsed().as_secs_f64() * SR as f64) as u64;
+            if due > pushed {
+                stream.push(&sine(OUT_FREQ, pushed, (due - pushed) as usize));
+                pushed = due;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let render_shared = out_shared.clone();
+    let render = std::thread::spawn(move || audio::render_loop(render_shared, false));
+
+    let measure = || {
+        collector.clear();
+        let device = record_playback_device(false, Duration::from_secs(3)).unwrap_or_default();
+        (tone_level(&collector.take(), APP_FREQ, SR), tone_level(&device, OUT_FREQ, SR))
+    };
+    std::thread::sleep(Duration::from_secs(3));
+    let before = measure();
+    let service = |verb| crate::win::cable::run_hidden("net.exe", &[verb, "audiosrv", "/y"]).map(|_| ());
+    let (stopped, began) = (service("stop"), service("start"));
+    std::thread::sleep(Duration::from_secs(15));
+    let after = measure();
+    let same_app = procs::snapshot().contains_key(&pid);
+    let restarted = stopped.is_ok() && began.is_ok() && same_app;
+    let detail = |b: f32, a: f32| {
+        format!("before {b:.3}, after {a:.3}; stop {stopped:?}, start {began:?}, same app still running {same_app}")
+    };
+    report.check(APP, restarted && before.0 > HEARD && after.0 > HEARD, &detail(before.0, after.0));
+    report.check(OUT, restarted && before.1 > HEARD && after.1 > HEARD, &detail(before.1, after.1));
+    shared.quit.store(true, Ordering::Relaxed);
+    out_shared.quit.store(true, Ordering::Relaxed);
+    manager.thread().unpark();
+    for t in [manager, output, feeder, render] {
+        let _ = t.join();
+    }
+}
+
 pub fn run(out_path: &str) {
     let _ = initialize_mta();
     let mut report = Report { text: String::new(), failed: false };
@@ -595,6 +671,7 @@ pub fn run(out_path: &str) {
             && has(&recording, "CABLE Output"),
         &format!("playback {playback:?}, recording {recording:?}"),
     );
+    test_sound_restart(&mut report);
     let _ = writeln!(report.text, "{}", if report.failed { "RESULT: FAILED" } else { "RESULT: ok" });
     print!("{}", report.text);
     let _ = std::fs::write(out_path, &report.text);
