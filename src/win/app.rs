@@ -20,23 +20,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, SetTimer, TranslateMessage, MSG,
 };
 
-/// What the Streamlabs source is called in every text; the device has the
-/// same name.
-const SOURCE_NAME: &str = audio::DEVICE_NAME;
-
 fn help_text() -> String {
     let _ = wasapi::initialize_mta();
-    let device = audio::source_device_name();
+    let (main, music) = audio::source_device_names();
     format!(
         "Streamlabs setup (one time)\n\n\
-1. Settings > Output: turn on \"Twitch VOD\".\n\
-2. Add a source: Audio Output Capture. Device: \"{device}\". Name it \"{SOURCE_NAME}\".\n\
+1. Settings > Audio: set Desktop Audio Device to Disabled.\n\
+2. Add two Audio Output Capture sources:\n\
+      sound - main: device \"{main}\"\n\
+      sound - music: device \"{music}\"\n\
 3. Gear above the mixer:\n\
-      Desktop Audio: Stream only\n\
-      {SOURCE_NAME}: VOD only\n\
-      Mic: both\n\
+      sound - main: tracks 1 and 2\n\
+      sound - music: track 1 only\n\
+      Mic: tracks 1 and 2\n\
 4. Tick your music apps in the one thing menu.\n\n\
-Test: play a song. Only the Desktop Audio meter should move."
+Track 1 is the stream, track 2 is the Twitch VOD."
     )
 }
 
@@ -89,45 +87,46 @@ fn icon(ok: bool) -> Icon {
     Icon::from_rgba(crate::icon::rgba(ok), size, size).expect("valid icon")
 }
 
-/// One line saying whether the VOD can be trusted right now. Problems come
-/// first, most serious first.
+/// One line saying whether the two mixes can be trusted right now. Problems
+/// come first, most serious first.
 fn status_line(view: &View) -> String {
     let status = &view.status;
     if status.paused {
         return "⚠  Paused: tick your music apps again, then Resume".to_string();
     }
     match status.output {
-        Output::Missing => return "⚠  VB-Cable is not installed: the VOD gets no desktop sound".to_string(),
+        Output::Missing => return "⚠  VB-Cable is not installed: nothing reaches Streamlabs".to_string(),
         Output::Error => return "⚠  VB-Cable is not responding: restart Windows".to_string(),
         Output::Starting => return "Starting…".to_string(),
         Output::Ok => {}
     }
+    match status.music_output {
+        Output::Missing => return "⚠  The \"sound - music\" device is missing: reinstall VB-Cable".to_string(),
+        Output::Error => return "⚠  The \"sound - music\" device is not responding: restart Windows".to_string(),
+        Output::Starting => return "Starting…".to_string(),
+        Output::Ok => {}
+    }
     if status.cable_is_default {
-        return "⚠  Windows output is set to VB-Cable: switch it to your headphones".to_string();
+        return "⚠  Windows output is set to a \"sound -\" device: switch it to your headphones".to_string();
     }
     if status.cable_is_default_mic {
-        return "⚠  Windows microphone is set to VB-Cable: switch it to your real mic".to_string();
+        return "⚠  Windows microphone is set to a \"sound -\" device: switch it to your real mic".to_string();
     }
     if !status.on_cable.is_empty() {
-        return format!("⚠  {} is playing into VB-Cable, so it IS in the VOD", view.labels(&status.on_cable));
+        return format!("⚠  {} is set to play into a \"sound -\" device: set it to your headphones", view.labels(&status.on_cable));
     }
     if view.music.is_empty() {
-        return "⚠  No music apps ticked yet: everything is going to the VOD".to_string();
+        return "⚠  No music apps ticked yet: everything is in sound - main".to_string();
     }
     if !status.failed.is_empty() {
-        return format!("⚠  {} is not reaching the VOD", view.labels(&status.failed));
+        return format!("⚠  {} is not reaching Streamlabs", view.labels(&status.failed));
     }
-    let playing: BTreeSet<String> = view.music.intersection(&status.apps).cloned().collect();
     let music = if view.music.len() > 3 {
         format!("{} music apps", view.music.len())
     } else {
         view.labels(&view.music)
     };
-    if playing.is_empty() {
-        format!("✓  Ready: {music} will be kept out of the VOD")
-    } else {
-        format!("✓  Keeping {music} out of the VOD")
-    }
+    format!("✓  {music} → sound - music, everything else → sound - main")
 }
 
 fn build_menu(view: &View) -> Menu {
@@ -142,7 +141,7 @@ fn build_menu(view: &View) -> Menu {
         let _ = menu.append(&MenuItem::with_id("sound", "Open sound settings…", true, None));
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&label("Music apps (kept out of the VOD)"));
+    let _ = menu.append(&label("Music apps (tick them to send them to sound - music)"));
 
     let mut all: BTreeSet<String> = status.apps.clone();
     all.extend(view.music.iter().cloned());
@@ -154,15 +153,15 @@ fn build_menu(view: &View) -> Menu {
     rows.sort_by_key(|(shown, _)| shown.to_lowercase());
     for (shown, exe) in rows {
         let note = if status.on_cable.contains(exe) {
-            Some("playing into VB-Cable, so it IS in the VOD")
+            Some("set to play into a \"sound -\" device")
         } else if !status.apps.contains(exe) {
             Some("not playing")
         } else if status.skipped.contains(exe) {
-            Some("silent in the VOD: a music app was opened from it")
+            Some("silent on stream: a music app was opened from it")
         } else if status.under_music.contains(exe) {
-            Some("kept out too: a music app opened it")
+            Some("counts as music: a music app opened it")
         } else if status.failed.contains(exe) {
-            Some("not reaching the VOD")
+            Some("not reaching Streamlabs")
         } else {
             None
         };
@@ -344,7 +343,9 @@ pub fn run(args: &[String]) {
     lock(&shared.status).paused = broken;
 
     let render_shared = shared.clone();
-    std::thread::spawn(move || audio::render_loop(render_shared));
+    std::thread::spawn(move || audio::render_loop(render_shared, false));
+    let music_shared = shared.clone();
+    std::thread::spawn(move || audio::render_loop(music_shared, true));
     let manager_shared = shared.clone();
     let manager = std::thread::spawn(move || audio::manager_loop(manager_shared));
     let song_shared = shared.clone();

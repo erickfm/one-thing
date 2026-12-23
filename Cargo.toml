@@ -1,6 +1,6 @@
 [package]
 name = "one-thing"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2021"
 description = "Keeps music out of your Twitch VOD: sends every app except your music apps to a virtual cable."
 

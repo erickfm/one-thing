@@ -57,10 +57,14 @@ pub struct Status {
     pub apps: BTreeSet<String>,
     /// Apps being sent to the mix.
     pub captured: BTreeSet<String>,
+    /// The music device ("sound - music").
+    pub music_output: Output,
     /// Apps left out because they launched a music app.
     pub skipped: BTreeSet<String>,
-    /// Apps left out because a music app started them.
+    /// Apps that count as music because a music app started them.
     pub under_music: BTreeSet<String>,
+    /// Apps being captured into the music mix right now.
+    pub music_captured: BTreeSet<String>,
     /// Apps Windows refused to let us capture.
     pub failed: BTreeSet<String>,
     /// Music apps playing straight into the cable, bypassing this program.
@@ -73,6 +77,7 @@ impl Status {
     /// Everything is working and nothing is bypassing the mix.
     pub fn healthy(&self) -> bool {
         self.output == Output::Ok
+            && self.music_output == Output::Ok
             && !self.cable_is_default
             && !self.cable_is_default_mic
             && !self.paused
@@ -110,6 +115,9 @@ pub struct CaptureStats {
 
 pub struct Shared {
     pub render_stats: RenderStats,
+    pub music_render_stats: RenderStats,
+    /// The mix of the ticked music apps.
+    pub music_mixer: Mixer,
     pub config: Mutex<Config>,
     pub config_path: PathBuf,
     pub status: Mutex<Status>,
@@ -122,9 +130,15 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn mixer_for(&self, music: bool) -> &Mixer {
+        if music { &self.music_mixer } else { &self.mixer }
+    }
+
     pub fn new(config: Config, config_path: PathBuf) -> Shared {
         Shared {
             render_stats: RenderStats::default(),
+            music_render_stats: RenderStats::default(),
+            music_mixer: Mixer::new(),
             config: Mutex::new(config),
             config_path,
             status: Mutex::new(Status::default()),
@@ -175,22 +189,42 @@ pub fn default_output_name() -> Res<String> {
 }
 
 /// The device whose name starts with `prefix`.
-/// What VB-Cable's two devices are renamed to, so the thing to pick in the
-/// streaming app says what it is.
-pub const DEVICE_NAME: &str = "Everything except music";
+/// What VB-Cable's devices are renamed to, so the things to pick in the
+/// streaming app say what they are.
+pub const MAIN_NAME: &str = "sound - main";
+pub const MUSIC_NAME: &str = "sound - music";
+/// VB-Cable's recording device carries both mixes together.
+const BOTH_NAME: &str = "sound - main + music";
 const CABLE_MAKER: &str = "vb-audio virtual cable";
 
-/// VB-Cable's main device of one kind (not its spare 16-channel one),
-/// whatever it is currently called.
-fn is_main_cable(name: &str) -> bool {
+/// VB-Cable's second playback device ("CABLE In 16ch"), which carries the
+/// music mix, whatever it is currently called.
+fn is_music_cable(name: &str) -> bool {
     let name = name.to_lowercase();
-    name.contains(CABLE_MAKER) && !name.contains("16")
+    name.contains(CABLE_MAKER) && (name.contains("16") || name.starts_with(&format!("{MUSIC_NAME} (")))
+}
+
+/// VB-Cable's first device of one kind, whatever it is currently called.
+fn is_main_cable(name: &str) -> bool {
+    name.to_lowercase().contains(CABLE_MAKER) && !is_music_cable(name)
 }
 
 /// Is this the device named by `prefix`? "CABLE Input" and "CABLE Output"
 /// also mean VB-Cable's devices after they have been renamed.
 fn is_output_cable(name: &str, prefix: &str) -> bool {
     name_matches(name, prefix) || (prefix.to_lowercase().starts_with("cable") && is_main_cable(name))
+}
+
+/// The playback device the music mix goes to.
+pub fn find_music_device() -> Res<Option<Device>> {
+    let enumerator = DeviceEnumerator::new()?;
+    for device in &enumerator.get_device_collection(Direction::Render)? {
+        let device = device?;
+        if is_music_cable(&device.get_friendlyname()?) {
+            return Ok(Some(device));
+        }
+    }
+    Ok(None)
 }
 
 pub fn find_device(prefix: &str, direction: Direction) -> Res<Option<Device>> {
@@ -224,57 +258,61 @@ fn cable_devices(direction: Direction) -> Vec<(String, String)> {
     found
 }
 
-/// Give VB-Cable's devices a name that says what they are for, and hide its
-/// spare 16-channel device. Returns true once nothing is left to do, and the
-/// id of a device it hid.
-pub fn name_cable_devices() -> (bool, Option<String>) {
+/// Give VB-Cable's devices names that say what they are for. Returns true
+/// once nothing is left to do.
+pub fn name_cable_devices() -> bool {
     let mut done = true;
-    let mut hidden = None;
     for direction in [Direction::Render, Direction::Capture] {
+        let render = matches!(direction, Direction::Render);
         for (id, name) in cable_devices(direction) {
-            if !is_main_cable(&name) {
-                match crate::win::defaults::set_visible(&id, false) {
-                    Ok(()) => {
-                        logln!("hid the spare device '{name}'");
-                        hidden = Some(id);
-                    }
-                    Err(e) => logln!("could not hide '{name}': {e}"),
-                }
-            } else if !name_matches(&name, DEVICE_NAME) {
-                match crate::win::defaults::rename(&id, DEVICE_NAME) {
-                    Ok(()) => logln!("renamed '{name}' to '{DEVICE_NAME}'"),
-                    Err(e) => {
-                        logln!("could not rename '{name}': {e}");
-                        done = false;
-                    }
+            let wanted = match (render, is_music_cable(&name)) {
+                (true, true) => MUSIC_NAME,
+                (true, false) => MAIN_NAME,
+                (false, _) => BOTH_NAME,
+            };
+            if name.starts_with(&format!("{wanted} (")) {
+                continue;
+            }
+            match crate::win::defaults::rename(&id, wanted) {
+                Ok(()) => logln!("renamed '{name}' to '{wanted}'"),
+                Err(e) => {
+                    logln!("could not rename '{name}': {e}");
+                    done = false;
                 }
             }
         }
     }
-    (done, hidden)
+    done
 }
 
 /// Undo `name_cable_devices`, for an uninstall that leaves VB-Cable in place.
-pub fn restore_cable_names(hidden: Option<&str>) {
-    for (direction, original) in [(Direction::Render, "CABLE Input"), (Direction::Capture, "CABLE Output")] {
+pub fn restore_cable_names() {
+    for direction in [Direction::Render, Direction::Capture] {
+        let render = matches!(direction, Direction::Render);
         for (id, name) in cable_devices(direction) {
-            if name_matches(&name, DEVICE_NAME) {
+            let original = match (render, is_music_cable(&name)) {
+                (true, true) => "CABLE In 16ch",
+                (true, false) => "CABLE Input",
+                (false, _) => "CABLE Output",
+            };
+            if !name.starts_with(original) {
                 let _ = crate::win::defaults::rename(&id, original);
             }
         }
     }
-    if let Some(id) = hidden {
-        let _ = crate::win::defaults::set_visible(id, true);
-    }
 }
 
-/// The full name of the device to pick in the streaming app, as it reads on
-/// this PC right now.
-pub fn source_device_name() -> String {
-    match find_device("CABLE Input", Direction::Render).ok().flatten().and_then(|d| d.get_friendlyname().ok()) {
-        Some(name) => name,
-        None => format!("{DEVICE_NAME} (VB-Audio Virtual Cable)"),
-    }
+/// The full names of the two devices to pick in the streaming app, as they
+/// read on this PC right now: (main, music).
+pub fn source_device_names() -> (String, String) {
+    let name = |device: Res<Option<Device>>, fallback: &str| {
+        device
+            .ok()
+            .flatten()
+            .and_then(|d| d.get_friendlyname().ok())
+            .unwrap_or_else(|| format!("{fallback} (VB-Audio Virtual Cable)"))
+    };
+    (name(find_device("CABLE Input", Direction::Render), MAIN_NAME), name(find_music_device(), MUSIC_NAME))
 }
 
 /// Ids of the working devices of one kind that are not VB-Cable's.
@@ -346,7 +384,7 @@ pub fn sessions(cable_prefix: &str, only_default: bool) -> Res<Sessions> {
     for device in &enumerator.get_device_collection(Direction::Render)? {
         let Ok(device) = device else { continue };
         let is_cable =
-            device.get_friendlyname().map(|n| is_output_cable(&n, cable_prefix)).unwrap_or(false);
+            device.get_friendlyname().map(|n| is_output_cable(&n, cable_prefix) || (cable_prefix.to_lowercase().starts_with("cable") && is_music_cable(&n))).unwrap_or(false);
         if !is_cable && only_default && device.get_id().ok() != default_id {
             continue;
         }
@@ -449,10 +487,10 @@ struct Capture {
     started: Instant,
 }
 
-fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>) -> Capture {
+fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>, music: bool) -> Capture {
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
-    let buf = shared.mixer.add();
+    let buf = shared.mixer_for(music).add();
     let capture = Capture {
         name: name.clone(),
         stop: stop.clone(),
@@ -463,6 +501,7 @@ fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>) -> Capture {
     let shared = shared.clone();
     let generation = shared.generation.load(Ordering::Relaxed);
     std::thread::spawn(move || {
+        let name = if music { format!("{name} [music]") } else { name };
         logln!("capture start: {name} (pid {pid})");
         pro_audio_priority();
         let should_stop = || {
@@ -481,7 +520,7 @@ fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>) -> Capture {
             Ok(Err(e)) => logln!("capture error: {name} (pid {pid}): {e}"),
             Err(_) => logln!("capture crashed: {name} (pid {pid})"),
         }
-        shared.mixer.remove(&buf);
+        shared.mixer_for(music).remove(&buf);
         done.store(true, Ordering::Relaxed);
     });
     capture
@@ -491,8 +530,9 @@ fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>) -> Capture {
 fn manage(shared: &Arc<Shared>) {
     let self_pid = std::process::id();
     // Keyed by (pid, creation time) so a reused pid counts as a new process.
-    let mut captures: HashMap<(u32, u64), Capture> = HashMap::new();
-    let mut retry_at: HashMap<(u32, u64), Instant> = HashMap::new();
+    // The third part says which mix it feeds: true for music.
+    let mut captures: HashMap<(u32, u64, bool), Capture> = HashMap::new();
+    let mut retry_at: HashMap<(u32, u64, bool), Instant> = HashMap::new();
     // Proper app names, looked up once per exe name (None = has none).
     let mut labels: HashMap<String, Option<String>> = HashMap::new();
     let mut defaults_fixed_at: Option<Instant> = None;
@@ -530,13 +570,17 @@ fn manage(shared: &Arc<Shared>) {
             && named_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))
         {
             named_at = Some(Instant::now());
-            let (done, hidden) = name_cable_devices();
-            naming_tries = if done { 3 } else { naming_tries + 1 };
+            // An earlier version hid the device now used for music.
+            let hidden = lock(&shared.config).hidden_device.take();
             if let Some(id) = hidden {
-                let mut config = lock(&shared.config);
-                config.hidden_device = Some(id);
+                match crate::win::defaults::set_visible(&id, true) {
+                    Ok(()) => logln!("made the music device visible again"),
+                    Err(e) => logln!("could not show the music device again: {e}"),
+                }
+                let config = lock(&shared.config);
                 let _ = config.save(&shared.config_path);
             }
+            naming_tries = if name_cable_devices() { 3 } else { naming_tries + 1 };
         }
         // Retried now and then, in case Windows switches it again.
         if real_run
@@ -549,11 +593,15 @@ fn manage(shared: &Arc<Shared>) {
         let mut plan = plan::plan(&procs, &found.pids, &music, &ignore, self_pid);
         if paused {
             plan.capture.clear();
+            plan.music_capture.clear();
         }
-        let wanted: HashMap<(u32, u64), String> = plan
+        let targets = plan
             .capture
             .iter()
-            .filter_map(|pid| procs.get(pid).map(|p| ((p.pid, p.created), p.name.clone())))
+            .map(|pid| (pid, false))
+            .chain(plan.music_capture.iter().map(|pid| (pid, true)));
+        let wanted: HashMap<(u32, u64, bool), String> = targets
+            .filter_map(|(pid, music)| procs.get(pid).map(|p| ((p.pid, p.created, music), p.name.clone())))
             .collect();
 
         // Music apps that are playing into the cable directly.
@@ -572,7 +620,7 @@ fn manage(shared: &Arc<Shared>) {
             if wanted.contains_key(key) && !finished {
                 return true;
             }
-            shared.mixer.remove(&c.buf);
+            shared.mixer_for(key.2).remove(&c.buf);
             c.stop.store(true, Ordering::Relaxed);
             if finished && wanted.contains_key(key) {
                 // It died while still wanted: Windows refused or the stream
@@ -592,7 +640,7 @@ fn manage(shared: &Arc<Shared>) {
                 continue;
             }
             retry_at.remove(key);
-            captures.insert(*key, spawn_capture(key.0, name.clone(), shared));
+            captures.insert(*key, spawn_capture(key.0, name.clone(), shared, key.2));
         }
 
         for pid in found.pids.iter().chain(&found.cable_pids) {
@@ -617,7 +665,10 @@ fn manage(shared: &Arc<Shared>) {
             status.skipped = plan.skipped;
             status.under_music = plan.under_music;
             status.on_cable = on_cable;
-            status.captured = captures.values().map(|c| c.name.clone()).collect();
+            status.captured =
+                captures.iter().filter(|(key, _)| !key.2).map(|(_, c)| c.name.clone()).collect();
+            status.music_captured =
+                captures.iter().filter(|(key, _)| key.2).map(|(_, c)| c.name.clone()).collect();
             // Only apps that are waiting to be retried, not ones recovered.
             status.failed = retry_at.keys().filter_map(|k| wanted.get(k).cloned()).collect();
         }
@@ -697,37 +748,44 @@ pub fn render_to(
     Ok(())
 }
 
-fn render_once(shared: &Shared) -> Result<(), (Output, String)> {
+fn render_once(shared: &Shared, music: bool) -> Result<(), (Output, String)> {
     let prefix = lock(&shared.config).output_device.clone();
-    let device = find_device(&prefix, Direction::Render)
-        .map_err(|e| (Output::Error, e.to_string()))?
-        .ok_or_else(|| (Output::Missing, format!("no playback device named '{prefix}…'")))?;
+    let found = if music { find_music_device() } else { find_device(&prefix, Direction::Render) };
+    let device = found.map_err(|e| (Output::Error, e.to_string()))?.ok_or_else(|| {
+        let what = if music { "no music device (VB-Cable's second input)".to_string() } else { format!("no playback device named '{prefix}…'") };
+        (Output::Missing, what)
+    })?;
     let name = device.get_friendlyname().unwrap_or_default();
+    let what = if music { "music mix" } else { "main mix" };
     render_to(
         &device,
-        &shared.mixer,
+        shared.mixer_for(music),
         &|| shared.quit.load(Ordering::Relaxed),
         &|| {
-            logln!("playing the mix into '{name}'");
-            lock(&shared.status).output = Output::Ok;
+            logln!("playing the {what} into '{name}'");
+            let mut status = lock(&shared.status);
+            if music { status.music_output = Output::Ok } else { status.output = Output::Ok }
         },
-        &shared.render_stats,
+        if music { &shared.music_render_stats } else { &shared.render_stats },
     )
     .map_err(|e| (Output::Error, e.to_string()))
 }
 
 /// Plays the mix into the cable, reconnecting whenever the device goes away.
-pub fn render_loop(shared: Arc<Shared>) {
+pub fn render_loop(shared: Arc<Shared>, music: bool) {
     let _ = initialize_mta();
     pro_audio_priority();
     let mut last_error = String::new();
     while !shared.quit.load(Ordering::Relaxed) {
-        let result = catch_unwind(AssertUnwindSafe(|| render_once(&shared)))
+        let result = catch_unwind(AssertUnwindSafe(|| render_once(&shared, music)))
             .unwrap_or_else(|_| Err((Output::Error, "the output thread crashed".to_string())));
         match result {
             Ok(()) => last_error.clear(),
             Err((state, e)) => {
-                lock(&shared.status).output = state;
+                {
+                    let mut status = lock(&shared.status);
+                    if music { status.music_output = state } else { status.output = state }
+                }
                 if e != last_error {
                     logln!("output unavailable: {e}");
                     last_error = e;

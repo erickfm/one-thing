@@ -252,7 +252,7 @@ pub fn uninstall(args: &[String]) {
 
     if cable_present && !remove_cable {
         // VB-Cable stays: give its devices their own names back.
-        crate::win::audio::restore_cable_names(config.hidden_device.as_deref());
+        crate::win::audio::restore_cable_names();
     }
     let mut restart = "";
     if remove_cable {
@@ -280,7 +280,7 @@ pub fn uninstall(args: &[String]) {
     if !quiet {
         crate::win::info_box(&format!(
             "one thing has been removed.{restart}\n\n\
-             In Streamlabs, turn the VOD track back on for Desktop Audio."
+             In Streamlabs, set Desktop Audio Device back to Default and remove the two \"sound -\" sources."
         ));
     }
 }

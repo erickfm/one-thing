@@ -6,9 +6,11 @@
 //!
 //! So each capture target covers itself and its direct children, and the
 //! rules here are:
-//! * never pick a target that is a music app or has a music app as a direct
-//!   child, even if that costs the target's own audio;
-//! * make sure every other app with audio is covered exactly once.
+//! * never pick a main-mix target that is a music app or has a music app as a
+//!   direct child, even if that costs the target's own audio;
+//! * make sure every other app with audio is covered exactly once;
+//! * music apps, and whatever they started, are covered exactly once by a
+//!   separate set of targets that feed the music mix.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -26,11 +28,13 @@ pub struct Proc {
 pub struct Plan {
     /// Processes to capture (each one covering its direct children too).
     pub capture: BTreeSet<u32>,
+    /// Processes to capture for the music mix, on the same terms.
+    pub music_capture: BTreeSet<u32>,
     /// Apps that are playing audio, for the menu (lower-case exe names).
     pub apps: BTreeSet<String>,
     /// Apps left out of the mix because they launched a music app.
     pub skipped: BTreeSet<String>,
-    /// Apps left out of the mix because a music app started them.
+    /// Apps that count as music because a music app started them.
     pub under_music: BTreeSet<String>,
 }
 
@@ -83,9 +87,14 @@ pub fn plan(
     // A process must not be captured if it has a direct child that must stay
     // out: that child would come along with it.
     let mut tainted: HashSet<u32> = HashSet::new();
+    // Parents of this program or the streaming app: never captured at all.
+    let mut tainted_hidden: HashSet<u32> = HashSet::new();
     for p in procs.values().filter(|p| hidden(p) || is_music(p)) {
         if let Some(parent) = parent(procs, p.pid) {
             tainted.insert(parent.pid);
+            if hidden(p) {
+                tainted_hidden.insert(parent.pid);
+            }
         }
     }
 
@@ -108,12 +117,30 @@ pub fn plan(
             continue;
         }
         out.apps.insert(p.name.clone());
-        if is_music(p) {
-            continue;
-        }
         // Anything a music app started counts as that music app.
-        if chain.iter().any(|a| is_music(&procs[a])) {
-            out.under_music.insert(p.name.clone());
+        let under_music = chain.iter().any(|a| is_music(&procs[a]));
+        if is_music(p) || under_music {
+            if !is_music(p) {
+                out.under_music.insert(p.name.clone());
+            }
+            let targets = &out.music_capture;
+            let parent_now = parent(procs, pid);
+            let covered =
+                targets.contains(&pid) || parent_now.is_some_and(|q| targets.contains(&q.pid));
+            if covered || tainted_hidden.contains(&pid) {
+                continue;
+            }
+            // As below: prefer a music parent, which also covers sibling
+            // helpers and a helper that restarts, unless that would capture
+            // something twice.
+            let via_parent = parent_now.filter(|q| {
+                is_music(q)
+                    && !tainted_hidden.contains(&q.pid)
+                    && !parent(procs, q.pid).is_some_and(|g| targets.contains(&g.pid))
+                    && !targets.iter().any(|t| parent(procs, *t).is_some_and(|x| x.pid == q.pid))
+            });
+            let target = via_parent.map(|q| q.pid).unwrap_or(pid);
+            out.music_capture.insert(target);
             continue;
         }
 
@@ -416,6 +443,14 @@ mod tests {
                 } else {
                     assert_eq!(n, 1, "pid {pid} covered {n}x: {rows:?} {sessions:?} {p:?}");
                 }
+            }
+            // The music mix: music (and what it started) exactly once,
+            // nothing else at all.
+            for &pid in &sessions {
+                let chain: Vec<u32> = std::iter::once(pid).chain(ancestors(&procs, pid)).collect();
+                let is_music = chain.iter().any(|a| procs[a].name == "music.exe");
+                let n = covered_by(&procs, &p.music_capture, pid);
+                assert_eq!(n, is_music as usize, "music mix, pid {pid}: {rows:?} {sessions:?} {p:?}");
             }
             // No music process is reachable from any target, session or not.
             for proc in procs.values().filter(|q| q.name == "music.exe") {

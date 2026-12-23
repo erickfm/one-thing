@@ -232,8 +232,8 @@ fn test_cable_round_trip(report: &mut Report) {
     );
 }
 
-/// Pull the mixer in real time into a collector, standing in for the cable.
-fn spawn_fake_output(shared: Arc<Shared>, collector: Collector) -> std::thread::JoinHandle<()> {
+/// Pull both mixes in real time into collectors, standing in for the devices.
+fn spawn_fake_output(shared: Arc<Shared>, main: Collector, music: Collector) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let started = Instant::now();
         let mut pulled = 0u64;
@@ -241,14 +241,100 @@ fn spawn_fake_output(shared: Arc<Shared>, collector: Collector) -> std::thread::
         while !shared.quit.load(Ordering::Relaxed) {
             let due = (started.elapsed().as_secs_f64() * SR as f64) as u64;
             if due > pulled {
-                block.resize((due - pulled) as usize * CHANNELS, 0.0);
-                shared.mixer.mix(&mut block);
-                collector.push(&block);
+                for (mixer, collector) in [(&shared.mixer, &main), (&shared.music_mixer, &music)] {
+                    block.clear();
+                    block.resize((due - pulled) as usize * CHANNELS, 0.0);
+                    mixer.mix(&mut block);
+                    collector.push(&block);
+                }
                 pulled = due;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
     })
+}
+
+/// Loopback-record a playback device: what a streaming app's "Audio Output
+/// Capture" of that device would get.
+fn record_playback_device(music: bool, dur: Duration) -> Result<Vec<f32>, String> {
+    let _ = initialize_mta();
+    let found = if music { audio::find_music_device() } else { audio::find_device("CABLE Input", Direction::Render) };
+    let device = found.map_err(|e| e.to_string())?.ok_or("device not found")?;
+    let collector = Collector::default();
+    let c = collector.clone();
+    let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
+    let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: audio::CAPTURE_BUFFER_HNS };
+    client
+        .initialize_client(&audio::format(), Direction::Capture, mode, None)
+        .map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    audio::pump_capture(&client, &mut |s| c.push(s), &|| started.elapsed() >= dur).map_err(|e| e.to_string())?;
+    Ok(collector.take())
+}
+
+/// The two mixes go to two devices. Does each device carry only its own mix,
+/// as a streaming app capturing that device would hear it?
+fn test_two_devices(report: &mut Report) {
+    const NAME: &str = "main and music devices stay separate";
+    const MAIN_FREQ: f32 = 1000.0;
+    const MUSIC_FREQ: f32 = 700.0;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    for (music, freq) in [(false, MAIN_FREQ), (true, MUSIC_FREQ)] {
+        let mixer = Arc::new(Mixer::new());
+        let stream = mixer.add();
+        let feed_stop = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut pushed = 0u64;
+            while !feed_stop.load(Ordering::Relaxed) {
+                let due = (started.elapsed().as_secs_f64() * SR as f64) as u64;
+                if due > pushed {
+                    stream.push(&sine(freq, pushed, (due - pushed) as usize));
+                    pushed = due;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }));
+        let render_stop = stop.clone();
+        threads.push(std::thread::spawn(move || {
+            let _ = initialize_mta();
+            let found = if music { audio::find_music_device() } else { audio::find_device("CABLE Input", Direction::Render) };
+            let device = found.map_err(|e| e.to_string())?.ok_or("playback device not found")?;
+            let stats = audio::RenderStats::default();
+            audio::render_to(&device, &mixer, &|| render_stop.load(Ordering::Relaxed), &|| {}, &stats)
+                .map_err(|e| e.to_string())
+        }));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let listeners: Vec<_> = [false, true]
+        .into_iter()
+        .map(|music| std::thread::spawn(move || record_playback_device(music, Duration::from_secs(3))))
+        .collect();
+    let heard: Vec<Result<Vec<f32>, String>> =
+        listeners.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("listener crashed".into()))).collect();
+    stop.store(true, Ordering::Relaxed);
+    let play_errors: Vec<String> = threads
+        .into_iter()
+        .filter_map(|t| t.join().unwrap_or_else(|_| Err("thread crashed".to_string())).err())
+        .collect();
+    match (&heard[0], &heard[1]) {
+        (Ok(main), Ok(music)) if play_errors.is_empty() => {
+            let level = |samples: &[f32], freq| tone_level(samples, freq, SR);
+            let (main_own, main_other) = (level(main, MAIN_FREQ), level(main, MUSIC_FREQ));
+            let (music_own, music_other) = (level(music, MUSIC_FREQ), level(music, MAIN_FREQ));
+            report.check(
+                NAME,
+                main_own > HEARD && music_own > HEARD && main_other < SILENT && music_other < SILENT,
+                &format!(
+                    "main device: main tone {main_own:.3}, music tone {main_other:.4}; \
+                     music device: music tone {music_own:.3}, main tone {music_other:.4}"
+                ),
+            );
+        }
+        _ => report.line("FAIL", NAME, &format!("heard {:?}, playing {play_errors:?}", heard.iter().map(|h| h.as_ref().map(|v| v.len())).collect::<Vec<_>>())),
+    }
 }
 
 /// 2 and 3. A separate app playing a 440 Hz tone: heard when unticked,
@@ -283,7 +369,8 @@ fn test_music_exclusion(report: &mut Report) {
     let manager_shared = shared.clone();
     let manager = std::thread::spawn(move || audio::manager_loop(manager_shared));
     let collector = Collector::default();
-    let output = spawn_fake_output(shared.clone(), collector.clone());
+    let music_collector = Collector::default();
+    let output = spawn_fake_output(shared.clone(), collector.clone(), music_collector.clone());
 
     std::thread::sleep(Duration::from_secs(2));
     collector.clear();
@@ -301,8 +388,10 @@ fn test_music_exclusion(report: &mut Report) {
     manager.thread().unpark();
     std::thread::sleep(Duration::from_millis(1500));
     collector.clear();
+    music_collector.clear();
     std::thread::sleep(Duration::from_secs(3));
     let samples = collector.take();
+    let music_level = tone_level(&music_collector.take(), FREQ, SR);
     let level = tone_level(&samples, FREQ, SR);
     let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     let status = lock(&shared.status).clone();
@@ -310,6 +399,12 @@ fn test_music_exclusion(report: &mut Report) {
         "ticked app is kept out of the mix",
         level < SILENT && !status.captured.contains("tonegen.exe"),
         &format!("tone level {level:.4}, loudest sample {peak:.4}, capturing {:?}", status.captured),
+    );
+
+    report.check(
+        "ticked app goes to the music mix",
+        music_level > HEARD && status.music_captured.contains("tonegen.exe"),
+        &format!("tone level {music_level:.3}, capturing for music {:?}", status.music_captured),
     );
 
     shared.quit.store(true, Ordering::Relaxed);
@@ -410,30 +505,34 @@ pub fn run(out_path: &str) {
         Ok(detail) => report.check("default device can be put back", true, &detail),
         Err(detail) => report.check("default device can be put back", false, &detail),
     }
-    // Very last: it renames the devices and hides the spare one.
-    let (done, hidden) = audio::name_cable_devices();
+    test_two_devices(&mut report);
+    // Very last: it renames the devices.
+    let done = audio::name_cable_devices();
     std::thread::sleep(Duration::from_secs(1));
-    let names: Vec<String> = [Direction::Render, Direction::Capture]
-        .into_iter()
-        .filter_map(|d| {
-            let all = DeviceEnumerator::new().ok()?.get_device_collection(d).ok()?;
-            Some((&all).into_iter().filter_map(|x| x.ok()?.get_friendlyname().ok()).collect::<Vec<_>>())
-        })
-        .flatten()
-        .collect();
-    let renamed = names.iter().filter(|n| n.starts_with(audio::DEVICE_NAME)).count();
+    let names = |d| audio::device_names(d).unwrap_or_default();
+    let (playback, recording) = (names(Direction::Render), names(Direction::Capture));
+    let has = |list: &[String], start: &str| list.iter().any(|n| n.starts_with(&format!("{start} (")));
     report.check(
-        "VB-Cable devices get a clear name",
-        done && renamed == 2 && hidden.is_some() && names.len() == 2,
-        &format!("devices now: {names:?}"),
+        "VB-Cable devices get clear names",
+        done && has(&playback, audio::MAIN_NAME) && has(&playback, audio::MUSIC_NAME) && has(&recording, "sound - main + music"),
+        &format!("playback {playback:?}, recording {recording:?}"),
     );
-    let both_found = matches!(audio::find_device("CABLE Input", Direction::Render), Ok(Some(_)))
-        && matches!(audio::find_device("CABLE Output", Direction::Capture), Ok(Some(_)));
-    report.check("renamed devices are still found", both_found, "");
-    audio::restore_cable_names(hidden.as_deref());
+    let name_of = |d: audio::Res<Option<wasapi::Device>>| d.ok().flatten().and_then(|d| d.get_friendlyname().ok()).unwrap_or_default();
+    let main = name_of(audio::find_device("CABLE Input", Direction::Render));
+    let music = name_of(audio::find_music_device());
+    report.check(
+        "renamed devices are still found",
+        main.starts_with(audio::MAIN_NAME) && music.starts_with(audio::MUSIC_NAME),
+        &format!("main '{main}', music '{music}'"),
+    );
+    audio::restore_cable_names();
     std::thread::sleep(Duration::from_secs(1));
-    let back = matches!(audio::find_device("CABLE Output", Direction::Capture).ok().flatten().and_then(|d| d.get_friendlyname().ok()), Some(n) if n.starts_with("CABLE Output"));
-    report.check("names can be put back", back, "");
+    let (playback, recording) = (names(Direction::Render), names(Direction::Capture));
+    report.check(
+        "names can be put back",
+        has(&playback, "CABLE Input") && has(&playback, "CABLE In 16ch") && has(&recording, "CABLE Output"),
+        &format!("playback {playback:?}, recording {recording:?}"),
+    );
     let _ = writeln!(report.text, "{}", if report.failed { "RESULT: FAILED" } else { "RESULT: ok" });
     print!("{}", report.text);
     let _ = std::fs::write(out_path, &report.text);

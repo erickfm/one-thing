@@ -2,15 +2,15 @@
 
 Keeps music out of your Twitch VOD while live viewers still hear it.
 
-A small Windows tray app. Tick the apps that play music; one thing sends
-**every other app's audio** to a virtual cable. Your streaming app uses that
-cable as the desktop audio for the Twitch VOD track, and normal Desktop Audio
-for the live track.
+A small Windows tray app. Tick the apps that play music. One thing then gives
+your streaming app two sound devices to capture:
 
-- Live viewers hear everything.
-- The VOD gets every app that is playing audio, except the ticked ones.
-- You hear everything as normal, with no added delay. Nothing about how your
-  apps play sound is changed.
+- **sound - main**: every app except the ticked ones.
+- **sound - music**: only the ticked ones.
+
+Put "sound - main" on the stream and VOD tracks, and "sound - music" on the
+stream track only. You hear everything as normal, with no added delay; nothing
+about how your apps play sound is changed.
 
 > **Status: tested automatically, not yet on a streaming PC.** Every build
 > runs an end-to-end check on a Windows build machine with VB-Cable installed
@@ -40,34 +40,30 @@ per-app capture turn noisy during long sessions.
 
 ## Streamlabs Desktop setup (one time)
 
-1. **Settings > Output**: turn on **Twitch VOD** (in Simple mode, turn on
-   "Advanced encoder settings" first). It is not available when multistreaming.
-2. Add a source: **Audio Output Capture** (or Audio Input Capture; either
-   works). Pick the device **Everything except music**, and give the source
-   the same name. Add it to every scene you stream with.
+With two audio tracks, track 1 as the streaming track and track 2 as the
+Twitch VOD track (Settings > Output):
+
+1. **Settings > Audio**: set **Desktop Audio Device** to **Disabled**.
+   Otherwise everything is heard twice.
+2. Add two **Audio Output Capture** sources:
+   - **sound - main**, device "sound - main (VB-Audio Virtual Cable)"
+   - **sound - music**, device "sound - music (VB-Audio Virtual Cable)"
 3. Open **Advanced Audio Settings** (the gear above the mixer):
-   | Source | Stream track | VOD track |
+   | Source | Track 1 (stream) | Track 2 (VOD) |
    |---|---|---|
-   | Desktop Audio | on | **off** (this is what keeps music out) |
-   | Everything except music | **off** | on |
+   | sound - main | on | on |
+   | sound - music | on | **off** |
    | Mic | on | on |
 4. Click the tray icon and tick every app that plays music.
-5. Check it: play only a song. The "Everything except music" meter must stay
-   still while Desktop Audio moves. Then play a game or a video: both move.
-6. Do a two-minute test stream with a song playing, then watch the VOD.
+5. Check it: play only a song and only the "sound - music" meter moves. Play
+   a game or a video and only "sound - main" moves. A local recording with
+   both tracks shows what each one gets.
 
-One thing renames VB-Cable's devices to **Everything except music** so the
-right one is obvious, and hides VB-Cable's spare "16ch" device. There is no
-music-only device: Desktop Audio carries everything, music included, which is
-why it goes to the stream only.
+One thing renames VB-Cable's devices itself: "CABLE Input" becomes
+"sound - main" and "CABLE In 16ch" becomes "sound - music". (VB-Cable's
+recording device becomes "sound - main + music"; it is not needed.)
 
-OBS Studio works the same way: enable **Twitch VOD Track** in Settings >
-Output, and use tracks 1 (stream) and 2 (VOD) in Advanced Audio Properties.
-
-If Streamlabs will not let you turn the stream track off for a source, use
-this instead: disable Desktop Audio in Settings > Audio, leave "Everything except
-music" on both tracks, and add the music app with Streamlabs' own
-**Application Audio Capture** source with its VOD track off.
+OBS Studio works the same way.
 
 ## Using it
 
@@ -77,10 +73,10 @@ ones that are music. The choice is remembered. You can tick more than one.
 
 - **Green icon with a 1**: working, and at least one music app is ticked.
 - **Red icon with a !**: something needs attention. The top line of the menu
-  says what: no music app is ticked yet, VB-Cable is missing or not
-  responding, Windows is using the cable as its output or microphone, a music
-  app is playing straight into the cable, an app is not reaching the VOD, or
-  one thing is paused.
+  says what: no music app is ticked yet, VB-Cable or one of its devices is
+  missing, Windows is using one of the "sound -" devices as its output or
+  microphone, an app is set to play straight into one, an app is not being
+  captured, or one thing is paused.
 
 Things to know:
 
@@ -89,20 +85,22 @@ Things to know:
   VOD, not just the music tab.
 - **A new app takes about a quarter of a second to join the mix.**
 - **Apps on any output device are included**, not only the default one. To
-  send only apps playing on the default device, set `"only_default_device":
-  true` in the settings file.
-- **An app that launched a music app is left out too.** Windows can only
-  capture "an app together with whatever it started", so one thing drops the
-  launcher rather than risk capturing the music. The same goes for an app
-  that a music app started. The menu says when either happens. Start the
-  music app from the Start menu to avoid it.
-- **A music app opened from an app already in the mix** (a link clicked in a
-  browser, say) can be heard for up to a quarter of a second before it is
-  noticed and its launcher dropped.
+  include only apps playing on the default device, set
+  `"only_default_device": true` in the settings file.
+- **Anything a music app starts counts as music too.**
+- **An app that launched a music app is left out of both mixes.** Windows can
+  only capture "an app together with whatever it started", so capturing the
+  launcher would bring the music with it. The menu says when this happens.
+  Start the music app from the Start menu to avoid it.
+- **A music app opened from an app already in the main mix** (a link clicked
+  in a browser, say) can be heard there for up to a quarter of a second
+  before it is noticed.
 - **The streaming app itself is never captured**, because its own sources
   already go to both tracks.
-- **The VOD's desktop audio runs roughly 50 to 80 milliseconds late.** If you
-  notice, give the "Everything except music" source a negative sync offset.
+- **Both mixes run roughly 50 to 80 milliseconds late.** If you notice, give
+  the two sources a negative sync offset.
+- **Everything the stream hears now passes through one thing**, music
+  included, so it has to be running while you stream.
 - **If the settings file is damaged**, one thing pauses the mix and asks you
   to tick your music apps again, rather than guess that nothing is music.
 - **This only affects the VOD.** Music played live can still get a DMCA
@@ -142,8 +140,8 @@ program, its settings and log, the Start menu shortcut, the start-with-Windows
 entry, the installed-apps entry, and VB-Cable if one thing installed it
 (Windows asks for permission; restart afterwards).
 
-Afterwards, in Streamlabs, turn Desktop Audio's VOD track back **on**, or your
-VODs will have no desktop sound.
+Afterwards, in Streamlabs, set Desktop Audio Device back to Default and remove
+the two "sound -" sources.
 
 To reinstall, run the downloaded `one-thing.exe` again. It starts from
 scratch, so tick your music apps again; the Streamlabs setup does not need
@@ -152,11 +150,13 @@ redoing if you left it in place.
 ## How it works
 
 Windows can capture the audio of one process and the processes it started
-directly ("process loopback"). One thing lists every process with an audio session, drops the
-music apps, the streaming app and itself, captures each remaining app, mixes
-them at 48 kHz stereo, and plays the mix into VB-Cable. Music apps are never
-captured in the first place, so a music app restarting does not put it in the
-mix. The list is re-checked four times a second.
+directly ("process loopback"). One thing lists every process with an audio
+session, leaves out the streaming app and itself, and captures each remaining
+app into one of two mixes at 48 kHz stereo: the ticked music apps into the
+music mix, everything else into the main mix. It plays the main mix into
+VB-Cable's first playback device and the music mix into its second. A
+streaming app's Audio Output Capture of each device gets exactly that mix.
+The list is re-checked four times a second.
 
 ## Testing
 
