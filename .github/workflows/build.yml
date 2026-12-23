@@ -87,6 +87,45 @@ jobs:
           Get-Content selftest.txt
           exit $p.ExitCode
 
+      # The real first-run path: self-install, then a complete uninstall.
+      - name: Install and uninstall
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          Get-Process tonegen -ErrorAction SilentlyContinue | Stop-Process -Force
+          $data = "$env:LOCALAPPDATA\one thing"
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $apps = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\one thing'
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\one thing.lnk"
+          $failed = $false
+          function Check($what, $ok) {
+            "{0}  {1}" -f ($(if ($ok) { 'PASS' } else { 'FAIL' })), $what
+            if (-not $ok) { $script:failed = $true }
+          }
+
+          Start-Process -FilePath .\one-thing.exe
+          Start-Sleep -Seconds 15
+          Check 'exe copied into the user folder' (Test-Path "$data\one-thing.exe")
+          Check 'tray app is running' ((Get-Process one-thing -ErrorAction SilentlyContinue | Measure-Object).Count -ge 1)
+          Check 'set to start with Windows' ((Get-ItemProperty $run -ErrorAction SilentlyContinue).'one thing' -like '*one-thing.exe*')
+          Check 'listed in installed apps with an uninstaller' ((Get-ItemProperty $apps -ErrorAction SilentlyContinue).UninstallString -like '*--uninstall*')
+          Check 'Start menu shortcut exists' (Test-Path $link)
+          "--- log ---"
+          Get-Content "$data\one-thing.log" -ErrorAction SilentlyContinue
+
+          $p = Start-Process -FilePath "$data\one-thing.exe" -ArgumentList '--uninstall','--quiet','--remove-cable' -PassThru
+          if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "uninstall did not finish" }
+          Start-Sleep -Seconds 12
+          Check 'tray app has stopped' ((Get-Process one-thing -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)
+          Check 'user folder is gone' (-not (Test-Path $data))
+          Check 'no longer starts with Windows' ($null -eq (Get-ItemProperty $run -ErrorAction SilentlyContinue).'one thing')
+          Check 'no longer listed in installed apps' (-not (Test-Path $apps))
+          Check 'Start menu shortcut is gone' (-not (Test-Path $link))
+          Check 'no temp folders left' ((Get-ChildItem $env:TEMP -Filter 'one-thing-vbcable-*' -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)
+          $devices = (Get-PnpDevice -FriendlyName '*VB-Audio*' -ErrorAction SilentlyContinue | Where-Object Present | Measure-Object).Count
+          Check "VB-Cable devices removed (still present: $devices)" ($devices -eq 0)
+          if ($failed) { exit 1 }
+
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')

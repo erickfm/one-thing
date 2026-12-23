@@ -41,6 +41,10 @@ pub fn run() {
         selftest::spawn_orphan_tone(number(i + 1, 5.0), number(i + 2, 440.0), number(i + 3, 0.0));
         return;
     }
+    if args.iter().any(|a| a == "--uninstall") {
+        install::uninstall(&args);
+        return;
+    }
     if args.iter().any(|a| a == "--song") {
         song::print_song();
         return;

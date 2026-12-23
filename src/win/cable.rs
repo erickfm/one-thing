@@ -36,7 +36,7 @@ fn system_tool(relative: &str) -> PathBuf {
     PathBuf::from(root).join("System32").join(relative)
 }
 
-fn run_hidden(tool: &str, args: &[&str]) -> Result<String, String> {
+pub fn run_hidden(tool: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(system_tool(tool))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -121,17 +121,14 @@ fn run_elevated(exe: &Path, params: &str, dir: &Path) -> Result<u32, InstallErro
     }
 }
 
-/// Download VB-Cable from VB-Audio, check its signature, and run its
-/// installer. Windows will ask for administrator approval and to trust the
-/// driver.
-pub fn install() -> Result<(), InstallError> {
-    unsafe {
-        // The shell wants a single-threaded apartment on the calling thread.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+const TEMP_PREFIX: &str = "one-thing-vbcable-";
+
+/// Download VB-Cable's installer from VB-Audio into a fresh temp folder and
+/// check its signature. Returns the installer and its folder.
+fn fetch_setup() -> Result<(PathBuf, PathBuf), String> {
     // An unpredictable folder name, so nothing can be waiting to swap files.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("one-thing-vbcable-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("{TEMP_PREFIX}{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create a temp folder: {e}"))?;
 
     let page = dir.join("page.html");
@@ -148,11 +145,44 @@ pub fn install() -> Result<(), InstallError> {
 
     let setup = dir.join("VBCABLE_Setup_x64.exe");
     if !setup.exists() {
-        return Err("the VB-Cable download did not contain VBCABLE_Setup_x64.exe".to_string().into());
+        return Err("the VB-Cable download did not contain VBCABLE_Setup_x64.exe".to_string());
     }
     verify_signature(&setup)?;
-    // -i installs, -h hides the installer's own window.
-    let code = run_elevated(&setup, "-i -h", &dir)?;
-    logln!("VB-Cable installer finished with exit code {code}");
+    Ok((setup, dir))
+}
+
+/// Delete the temp folders left by earlier installs.
+pub fn clean_temp() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn run_setup(params: &str) -> Result<(), InstallError> {
+    unsafe {
+        // The shell wants a single-threaded apartment on the calling thread.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let (setup, dir) = fetch_setup()?;
+    let result = run_elevated(&setup, params, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let code = result?;
+    logln!("VB-Cable installer ({params}) finished with exit code {code}");
     Ok(())
+}
+
+/// Download VB-Cable from VB-Audio, check its signature, and install it.
+/// Windows will ask for administrator approval and to trust the driver.
+pub fn install() -> Result<(), InstallError> {
+    // -i installs, -h hides the installer's own window.
+    run_setup("-i -h")
+}
+
+/// Remove VB-Cable, using VB-Audio's own installer.
+pub fn uninstall() -> Result<(), InstallError> {
+    // -u uninstalls, -h hides the installer's own window.
+    run_setup("-u -h")
 }

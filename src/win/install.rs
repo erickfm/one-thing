@@ -7,7 +7,8 @@ use std::time::Duration;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER,
+    REG_DWORD, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
@@ -16,6 +17,8 @@ use windows::Win32::System::Threading::{
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "one thing";
 const QUIT_EVENT: &str = "Local\\one-thing-quit";
+/// Where Windows keeps its "Installed apps" list for this user.
+const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\one thing";
 
 pub fn installed_exe() -> PathBuf {
     data_dir().join("one-thing.exe")
@@ -78,7 +81,7 @@ pub fn ensure_installed() -> bool {
         return false;
     }
     if first_install {
-        set_autostart(true);
+        set_autostart_for(&target, true);
     }
     let flag = if first_install { "--installed" } else { "--updated" };
     match std::process::Command::new(&target).arg(flag).spawn() {
@@ -106,29 +109,164 @@ pub fn autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(enabled: bool) {
-    let key = HSTRING::from(RUN_KEY);
-    let value = HSTRING::from(RUN_VALUE);
+    // Normally the installed copy; a --portable copy registers itself.
+    let exe = std::env::current_exe().unwrap_or_else(|_| installed_exe());
+    set_autostart_for(&exe, enabled);
+}
+
+fn set_reg_string(key: &str, name: &str, value: &str) {
+    let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        if enabled {
-            // Normally the installed copy; a --portable copy registers itself.
-            let exe = std::env::current_exe().unwrap_or_else(|_| installed_exe());
-            let command: Vec<u16> = format!("\"{}\"", exe.display())
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let result = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                &key,
-                &value,
-                REG_SZ.0,
-                Some(command.as_ptr().cast()),
-                (command.len() * 2) as u32,
-            );
-            if result.is_err() {
-                logln!("could not enable start with Windows: {result:?}");
-            }
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, PCWSTR(value.as_ptr()));
+        let result = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(key),
+            &HSTRING::from(name),
+            REG_SZ.0,
+            Some(data.as_ptr().cast()),
+            (data.len() * 2) as u32,
+        );
+        if result.is_err() {
+            logln!("could not write registry value {name}: {result:?}");
         }
+    }
+}
+
+fn set_reg_number(key: &str, name: &str, value: u32) {
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(key),
+            &HSTRING::from(name),
+            REG_DWORD.0,
+            Some((&value as *const u32).cast()),
+            4,
+        );
+    }
+}
+
+fn set_autostart_for(exe: &std::path::Path, enabled: bool) {
+    if enabled {
+        set_reg_string(RUN_KEY, RUN_VALUE, &format!("\"{}\"", exe.display()));
+    } else {
+        unsafe {
+            let value = HSTRING::from(RUN_VALUE);
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), PCWSTR(value.as_ptr()));
+        }
+    }
+}
+
+pub fn start_menu_shortcut() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(data_dir);
+    base.join("Microsoft\\Windows\\Start Menu\\Programs\\one thing.lnk")
+}
+
+/// Make the installed copy findable: an entry in Windows' installed-apps
+/// list (with a working Uninstall button) and a Start menu shortcut. Safe to
+/// call on every start; it repairs whatever is missing.
+pub fn register() {
+    let exe = installed_exe();
+    if !exe.exists() {
+        return;
+    }
+    let exe_text = exe.display().to_string();
+    set_reg_string(UNINSTALL_KEY, "DisplayName", "one thing");
+    set_reg_string(UNINSTALL_KEY, "DisplayVersion", env!("CARGO_PKG_VERSION"));
+    set_reg_string(UNINSTALL_KEY, "Publisher", "one thing");
+    set_reg_string(UNINSTALL_KEY, "InstallLocation", &data_dir().display().to_string());
+    set_reg_string(UNINSTALL_KEY, "DisplayIcon", &exe_text);
+    set_reg_string(UNINSTALL_KEY, "UninstallString", &format!("\"{exe_text}\" --uninstall"));
+    set_reg_number(UNINSTALL_KEY, "NoModify", 1);
+    set_reg_number(UNINSTALL_KEY, "NoRepair", 1);
+    if let Ok(meta) = std::fs::metadata(&exe) {
+        set_reg_number(UNINSTALL_KEY, "EstimatedSize", (meta.len() / 1024) as u32);
+    }
+
+    let shortcut = start_menu_shortcut();
+    if !shortcut.exists() {
+        let quote = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
+        let script = format!(
+            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); \
+             $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; \
+             $s.Description = 'Keeps music out of your Twitch VOD'; $s.Save()",
+            quote(&shortcut),
+            quote(&exe),
+            quote(&data_dir())
+        );
+        if let Err(e) = crate::win::cable::run_hidden(
+            "WindowsPowerShell\\v1.0\\powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", &script],
+        ) {
+            logln!("could not create the Start menu shortcut: {e}");
+        }
+    }
+}
+
+const UNINSTALL_ASK: &str = "Remove one thing from this PC?\n\n\
+Its settings, including your list of music apps, will be deleted.";
+
+const UNINSTALL_CABLE_ASK: &str = "Also remove VB-Cable, the virtual audio device one thing uses?\n\n\
+Choose No if you use VB-Cable for anything else, or if you plan to install one thing again.";
+
+/// `one-thing.exe --uninstall`: remove everything this program put on the
+/// PC. With `--quiet` nothing is asked; add `--remove-cable` to take
+/// VB-Cable out too.
+pub fn uninstall(args: &[String]) {
+    let quiet = args.iter().any(|a| a == "--quiet");
+    if !quiet && !crate::win::ask_box(UNINSTALL_ASK) {
+        return;
+    }
+    let _ = wasapi::initialize_mta();
+    let cable_present = matches!(
+        crate::win::audio::find_device("CABLE Input", wasapi::Direction::Render),
+        Ok(Some(_))
+    );
+    let remove_cable = if quiet {
+        args.iter().any(|a| a == "--remove-cable")
+    } else {
+        cable_present && crate::win::ask_box(UNINSTALL_CABLE_ASK)
+    };
+
+    // Stop the copy in the tray and give it a moment to go.
+    ask_running_copy_to_quit();
+    std::thread::sleep(Duration::from_secs(2));
+
+    set_autostart_for(&installed_exe(), false);
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY));
+    }
+    let _ = std::fs::remove_file(start_menu_shortcut());
+
+    let mut cable_note = "";
+    if remove_cable {
+        cable_note = match crate::win::cable::uninstall() {
+            Ok(()) => "\n\nVB-Cable was removed too. Restart Windows to finish removing it.",
+            Err(_) => {
+                "\n\nVB-Cable could not be removed automatically. You can remove \
+                 \"VB-Audio Virtual Cable\" from Windows' installed apps list."
+            }
+        };
+    }
+    crate::win::cable::clean_temp();
+
+    // This exe lives in the folder being removed, so hand the deletion to a
+    // command that runs after we have exited.
+    let dir = data_dir();
+    if dir.ends_with("one thing") {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let _ = std::process::Command::new(PathBuf::from(root).join("System32\\cmd.exe"))
+            .raw_arg(format!("/c ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display()))
+            .current_dir(std::env::temp_dir())
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+
+    if !quiet {
+        crate::win::info_box(&format!(
+            "one thing has been removed.{cable_note}\n\n\
+             In Streamlabs, turn the VOD track back ON for Desktop Audio, and delete the \
+             \"CABLE Output\" source. Otherwise your VODs will have no desktop sound.\n\n\
+             To install it again, just run the downloaded one-thing.exe."
+        ));
     }
 }

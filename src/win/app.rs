@@ -164,6 +164,7 @@ fn build_menu(view: &View) -> Menu {
         None,
     ));
     let _ = menu.append(&MenuItem::with_id("log", "Open log", true, None));
+    let _ = menu.append(&MenuItem::with_id("uninstall", "Uninstall…", true, None));
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&label(&format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))));
     let _ = menu.append(&MenuItem::with_id("quit", "Quit", true, None));
@@ -238,6 +239,13 @@ pub fn run(args: &[String]) {
         return;
     }
     let quit_event = QuitEvent::create();
+    if !args.iter().any(|a| a == "--portable") {
+        // Keep the installed-apps entry and Start menu shortcut in place.
+        std::thread::spawn(|| {
+            install::register();
+            cable::clean_temp();
+        });
+    }
 
     let config_path = dir.join("config.json");
     let (config, broken) = load_config(&config_path);
@@ -347,6 +355,13 @@ pub fn run(args: &[String]) {
                     }
                     "autostart" => install::set_autostart(!install::autostart_enabled()),
                     "log" => cable::open(&data_dir().join("one-thing.log").to_string_lossy()),
+                    "uninstall" => {
+                        // A separate copy asks and does the work; it tells
+                        // this one to quit if she goes ahead.
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = std::process::Command::new(exe).arg("--uninstall").spawn();
+                        }
+                    }
                     "quit" => quit = true,
                     _ => {}
                 }
