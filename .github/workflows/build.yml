@@ -152,6 +152,24 @@ jobs:
           "--- log ---"
           Get-Content "$data\one-thing.log" -ErrorAction SilentlyContinue
 
+          # Updating: fetch the latest release and let it replace the
+          # installed copy while that copy is running.
+          Start-Process -Wait -FilePath "$data\one-thing.exe" -ArgumentList '--check-update','update.txt'
+          Get-Content update.txt
+          curl.exe -sSL --fail -o latest.exe https://github.com/erickfm/one-thing/releases/latest/download/one-thing.exe
+          $latest = (Get-FileHash latest.exe -Algorithm SHA256).Hash
+          $before = (Get-FileHash "$data\one-thing.exe" -Algorithm SHA256).Hash
+          $u = Start-Process -FilePath "$data\one-thing.exe" -ArgumentList '--update-now' -PassThru
+          $u.WaitForExit(120000) | Out-Null
+          Start-Sleep -Seconds 20
+          $after = (Get-FileHash "$data\one-thing.exe" -Algorithm SHA256).Hash
+          "installed before: $before"; "latest release:   $latest"; "installed after:  $after"
+          Check 'update check reads the latest release' ((Get-Content update.txt -Raw) -match 'latest \d+\.\d+\.\d+, checksum Some')
+          Check 'installed copy was replaced by the latest release' ($after -eq $latest)
+          Check 'tray app is running again after the update' ((Get-Process one-thing -ErrorAction SilentlyContinue | Measure-Object).Count -ge 1)
+          "--- log after update ---"
+          Get-Content "$data\one-thing.log" -Tail 12 -ErrorAction SilentlyContinue
+
           $p = Start-Process -FilePath "$data\one-thing.exe" -ArgumentList '--uninstall','--quiet','--remove-cable' -PassThru
           if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "uninstall did not finish" }
           Start-Sleep -Seconds 12
@@ -187,11 +205,13 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           sum=$(sha256sum one-thing.exe | cut -d' ' -f1)
+          # The app's updater checks its download against this file.
+          echo "$sum" > one-thing.exe.sha256
           notes="Download **one-thing.exe** below and run it. Windows may show a blue \"Windows protected your PC\" box because the file is not signed: click **More info**, then **Run anyway**. See the README for the Streamlabs setup.
 
           SHA-256: \`$sum\`"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" one-thing.exe --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" one-thing.exe one-thing.exe.sha256 --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" one-thing.exe --repo "$GITHUB_REPOSITORY" --title "one thing $TAG" --notes "$notes"
+            gh release create "$TAG" one-thing.exe one-thing.exe.sha256 --repo "$GITHUB_REPOSITORY" --title "one thing $TAG" --notes "$notes"
           fi

@@ -10,6 +10,7 @@ pub mod log;
 mod procs;
 mod selftest;
 mod song;
+mod update;
 
 use windows::core::HSTRING;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -44,6 +45,14 @@ pub fn run() {
     }
     if args.iter().any(|a| a == "--uninstall") {
         install::uninstall(&args);
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--check-update") {
+        update::report(args.get(i + 1).map(String::as_str).unwrap_or("update.txt"));
+        return;
+    }
+    if args.iter().any(|a| a == "--update-now") {
+        update::force();
         return;
     }
     if args.iter().any(|a| a == "--name-devices") {

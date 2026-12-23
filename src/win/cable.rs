@@ -53,7 +53,7 @@ pub fn run_hidden(tool: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn download(url: &str, to: &Path) -> Result<(), String> {
+pub fn download(url: &str, to: &Path) -> Result<(), String> {
     let to = to.to_string_lossy();
     run_hidden("curl.exe", &["-sSL", "--fail", "-A", "Mozilla/5.0", "-o", &to, url]).map(|_| ())
 }
@@ -127,7 +127,7 @@ fn run_elevated(exe: &Path, params: &str, dir: &Path, hide: bool) -> Result<u32,
 
 const TEMP_PREFIX: &str = "one-thing-vbcable-";
 
-fn new_temp_dir() -> Result<PathBuf, String> {
+pub fn new_temp_dir() -> Result<PathBuf, String> {
     // An unpredictable folder name, so nothing can be waiting to swap files.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = std::env::temp_dir().join(format!("{TEMP_PREFIX}{}-{nanos}", std::process::id()));

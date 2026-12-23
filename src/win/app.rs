@@ -65,6 +65,9 @@ struct View {
     remembered: BTreeMap<String, String>,
     autostart: bool,
     installing: bool,
+    /// A newer version that can be installed.
+    update: Option<String>,
+    updating: bool,
 }
 
 impl View {
@@ -209,6 +212,12 @@ fn build_menu(view: &View) -> Menu {
         view.autostart,
         None,
     ));
+    let update_item = match (&view.update, view.updating) {
+        (_, true) => MenuItem::with_id("update", "Updating…", false, None),
+        (Some(version), false) => MenuItem::with_id("update", format!("Update to {version}"), true, None),
+        (None, false) => MenuItem::with_id("update", "Check for updates", true, None),
+    };
+    let _ = menu.append(&update_item);
     let _ = menu.append(&MenuItem::with_id("log", "Open log", true, None));
     let _ = menu.append(&MenuItem::with_id("uninstall", "Uninstall…", true, None));
     let _ = menu.append(&PredefinedMenuItem::separator());
@@ -330,6 +339,38 @@ fn load_config(path: &std::path::Path) -> (Config, bool) {
     }
 }
 
+/// The menu's update item: install the newer version if one is known,
+/// otherwise look for one now and say what was found.
+fn run_update(update: &std::sync::Mutex<Option<crate::update::Release>>, updating: &AtomicBool) {
+    use crate::win::update;
+    if updating.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let known = lock(update).clone();
+    let found = match known {
+        Some(release) => Ok(Some(release)),
+        None => update::available(),
+    };
+    match found {
+        Ok(Some(release)) => {
+            *lock(update) = Some(release.clone());
+            // On success the new version takes over and this one quits.
+            if let Err(e) = update::install(&release) {
+                logln!("update failed: {e}");
+                warn_box("The update could not be installed. Details are in the log (Open log).");
+            } else {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        }
+        Ok(None) => info_box(&format!("one thing {} is the latest version.", update::CURRENT)),
+        Err(e) => {
+            logln!("update check failed: {e}");
+            warn_box("Could not check for updates. Is the internet connection working?");
+        }
+    }
+    updating.store(false, Ordering::SeqCst);
+}
+
 fn song_command_text() -> String {
     format!(
         "MixItUp > External Program action\n\nProgram:\n{}\n\nArguments:\n--song\n\n(Ctrl+C copies this.)",
@@ -382,7 +423,24 @@ pub fn run(args: &[String]) {
     std::thread::spawn(move || crate::win::song::song_loop(song_shared));
 
     let installing = Arc::new(AtomicBool::new(false));
-    let make_view = |shared: &Shared, installing: &AtomicBool| {
+    // Look for a newer release shortly after starting and a few times a day.
+    // It only changes a menu item; nothing pops up.
+    let update: Arc<std::sync::Mutex<Option<crate::update::Release>>> = Arc::default();
+    let updating = Arc::new(AtomicBool::new(false));
+    if !has("--portable") {
+        let update = update.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(20));
+            match crate::win::update::available() {
+                Ok(found) => *lock(&update) = found,
+                Err(e) => logln!("update check failed: {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+        });
+    }
+    let view_update = update.clone();
+    let view_updating = updating.clone();
+    let make_view = move |shared: &Shared, installing: &AtomicBool| {
         let status = lock(&shared.status).clone();
         let (music, remembered) = {
             let config = lock(&shared.config);
@@ -394,6 +452,8 @@ pub fn run(args: &[String]) {
             remembered,
             autostart: install::autostart_enabled(),
             installing: installing.load(Ordering::SeqCst),
+            update: lock(&view_update).as_ref().map(|r| r.version.clone()),
+            updating: view_updating.load(Ordering::SeqCst),
         }
     };
 
@@ -483,6 +543,10 @@ pub fn run(args: &[String]) {
                     }
                     "quit" => quit = true,
                     "sound" => cable::open("ms-settings:sound"),
+                    "update" => {
+                        let (update, updating) = (update.clone(), updating.clone());
+                        std::thread::spawn(move || run_update(&update, &updating));
+                    }
                     "names" => {
                         let manager = manager.thread().clone();
                         std::thread::spawn(move || {
