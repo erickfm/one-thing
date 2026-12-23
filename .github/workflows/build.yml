@@ -81,12 +81,15 @@ jobs:
             $window = $auto::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Children, $named)
             if (-not $window) { continue }
             $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-            "trust window says: " + (($all | ForEach-Object { $_.Current.Name } | Where-Object { $_ }) -join ' | ')
-            $button = $all | Where-Object { $_.Current.Name -eq 'Install' -and $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button } | Select-Object -First 1
-            if ($button) {
-              $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-              "clicked Install"
+            foreach ($item in $all) {
+              if ($item.Current.Name -ne 'Install') { continue }
+              "found '$($item.Current.Name)' ($($item.Current.ControlType.ProgrammaticName))"
+              try {
+                $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                "clicked Install"
+              } catch { "could not click: $_" }
             }
+            Start-Sleep -Seconds 5
           }
           if ($p.HasExited) { "installer exit code: $($p.ExitCode)" } else { "installer did not finish"; $p.Kill() }
           Start-Sleep -Seconds 10
