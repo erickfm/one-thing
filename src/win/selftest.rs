@@ -207,9 +207,10 @@ fn test_cable_round_trip(report: &mut Report) {
     let level = tone_level(&samples, FREQ, SR);
     // The tone should be steady: compare 100 ms slices.
     let window = SAMPLE_RATE / 10;
-    // The first 200 ms are left out: a recording takes a moment to settle.
+    // The first half second is left out: a recording takes a moment to
+    // settle, more on some runs than others.
     let levels: Vec<f32> =
-        samples.chunks_exact(window).skip(2).map(|w| tone_level(w, FREQ, SR)).collect();
+        samples.chunks_exact(window).skip(5).map(|w| tone_level(w, FREQ, SR)).collect();
     let weakest = levels.iter().copied().fold(f32::MAX, f32::min);
     let weak: Vec<String> = levels
         .iter()

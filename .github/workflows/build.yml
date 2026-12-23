@@ -128,6 +128,7 @@ jobs:
 
       # The real first-run path: self-install, then a complete uninstall.
       - name: Install and uninstall
+        if: always()
         shell: pwsh
         timeout-minutes: 8
         run: |
