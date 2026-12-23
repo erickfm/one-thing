@@ -23,12 +23,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 fn help_text() -> String {
     let _ = wasapi::initialize_mta();
     let (main, music) = audio::source_device_names();
+    let has_music_device = matches!(audio::find_music_device(), Ok(Some(_)));
+    let music_source = if has_music_device {
+        format!("sound - music: Audio Output Capture, device \"{music}\"")
+    } else {
+        "sound - music: Application Audio Capture, pick your music app".to_string()
+    };
     format!(
         "Streamlabs setup (one time)\n\n\
 1. Settings > Audio: set Desktop Audio Device to Disabled.\n\
-2. Add two Audio Output Capture sources:\n\
-      sound - main: device \"{main}\"\n\
-      sound - music: device \"{music}\"\n\
+2. Add two sources:\n\
+      sound - main: Audio Output Capture, device \"{main}\"\n\
+      {music_source}\n\
 3. Gear above the mixer:\n\
       sound - main: tracks 1 and 2\n\
       sound - music: track 1 only\n\
@@ -100,12 +106,6 @@ fn status_line(view: &View) -> String {
         Output::Starting => return "Starting…".to_string(),
         Output::Ok => {}
     }
-    match status.music_output {
-        Output::Missing => return "⚠  The \"sound - music\" device is missing: reinstall VB-Cable".to_string(),
-        Output::Error => return "⚠  The \"sound - music\" device is not responding: restart Windows".to_string(),
-        Output::Starting => return "Starting…".to_string(),
-        Output::Ok => {}
-    }
     if status.cable_is_default {
         return "⚠  Windows output is set to a \"sound -\" device: switch it to your headphones".to_string();
     }
@@ -126,7 +126,11 @@ fn status_line(view: &View) -> String {
     } else {
         view.labels(&view.music)
     };
-    format!("✓  {music} → sound - music, everything else → sound - main")
+    if status.music_output == Output::Ok {
+        format!("✓  {music} → sound - music, everything else → sound - main")
+    } else {
+        format!("✓  sound - main has everything except {music}")
+    }
 }
 
 fn build_menu(view: &View) -> Menu {
@@ -141,7 +145,7 @@ fn build_menu(view: &View) -> Menu {
         let _ = menu.append(&MenuItem::with_id("sound", "Open sound settings…", true, None));
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&label("Music apps (tick them to send them to sound - music)"));
+    let _ = menu.append(&label("Music apps (kept out of sound - main)"));
 
     let mut all: BTreeSet<String> = status.apps.clone();
     all.extend(view.music.iter().cloned());

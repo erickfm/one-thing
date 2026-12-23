@@ -553,8 +553,12 @@ pub fn run(out_path: &str) {
         Ok(detail) => report.check("default device can be put back", true, &detail),
         Err(detail) => report.check("default device can be put back", false, &detail),
     }
-    probe_two_devices(&mut report);
-    test_two_devices(&mut report);
+    // Only with a second virtual cable installed for the music mix.
+    let music_device = matches!(audio::find_music_device(), Ok(Some(_)));
+    if music_device {
+        probe_two_devices(&mut report);
+        test_two_devices(&mut report);
+    }
     // Very last: it renames the devices.
     let (done, hidden) = audio::name_cable_devices();
     std::thread::sleep(Duration::from_secs(1));
@@ -564,7 +568,9 @@ pub fn run(out_path: &str) {
     report.check(
         "virtual devices get clear names",
         done && hidden.is_some()
-            && [&playback, &recording].iter().all(|l| has(l, audio::MAIN_NAME) && has(l, audio::MUSIC_NAME) && l.len() == 2),
+            && [&playback, &recording].iter().all(|l| {
+                has(l, audio::MAIN_NAME) && (!music_device || has(l, audio::MUSIC_NAME)) && l.len() == 1 + music_device as usize
+            }),
         &format!("playback {playback:?}, recording {recording:?}"),
     );
     let name_of = |d: audio::Res<Option<wasapi::Device>>| d.ok().flatten().and_then(|d| d.get_friendlyname().ok()).unwrap_or_default();
@@ -572,7 +578,7 @@ pub fn run(out_path: &str) {
     let music = name_of(audio::find_music_device());
     report.check(
         "renamed devices are still found",
-        main.starts_with(audio::MAIN_NAME) && music.starts_with(audio::MUSIC_NAME),
+        main.starts_with(audio::MAIN_NAME) && (!music_device || music.starts_with(audio::MUSIC_NAME)),
         &format!("main '{main}', music '{music}'"),
     );
     audio::restore_cable_names(hidden.as_deref());
@@ -580,7 +586,10 @@ pub fn run(out_path: &str) {
     let (playback, recording) = (names(Direction::Render), names(Direction::Capture));
     report.check(
         "names can be put back",
-        has(&playback, "CABLE Input") && has(&playback, "Hi-Fi Cable Input") && has(&recording, "CABLE Output"),
+        has(&playback, "CABLE Input")
+            && has(&playback, "CABLE In 16ch")
+            && (!music_device || has(&playback, "Hi-Fi Cable Input"))
+            && has(&recording, "CABLE Output"),
         &format!("playback {playback:?}, recording {recording:?}"),
     );
     let _ = writeln!(report.text, "{}", if report.failed { "RESULT: FAILED" } else { "RESULT: ok" });

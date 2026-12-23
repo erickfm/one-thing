@@ -57,7 +57,9 @@ pub struct Status {
     pub apps: BTreeSet<String>,
     /// Apps being sent to the mix.
     pub captured: BTreeSet<String>,
-    /// The music device ("sound - music").
+    /// The music device ("sound - music"), if a second virtual cable is
+    /// installed. Without one the app still works: music is simply left out
+    /// of the main mix.
     pub music_output: Output,
     /// Apps left out because they launched a music app.
     pub skipped: BTreeSet<String>,
@@ -77,7 +79,6 @@ impl Status {
     /// Everything is working and nothing is bypassing the mix.
     pub fn healthy(&self) -> bool {
         self.output == Output::Ok
-            && self.music_output == Output::Ok
             && !self.cable_is_default
             && !self.cable_is_default_mic
             && !self.paused
@@ -600,9 +601,12 @@ fn manage(shared: &Arc<Shared>) {
             move_defaults_off_cable(&found, &prefix);
         }
         let mut plan = plan::plan(&procs, &found.pids, &music, &ignore, self_pid);
+        // Music is only captured when there is a device to play it into.
+        if paused || lock(&shared.status).music_output != Output::Ok {
+            plan.music_capture.clear();
+        }
         if paused {
             plan.capture.clear();
-            plan.music_capture.clear();
         }
         let targets = plan
             .capture
@@ -796,7 +800,8 @@ pub fn render_loop(shared: Arc<Shared>, music: bool) {
                     if music { status.music_output = state } else { status.output = state }
                 }
                 if e != last_error {
-                    logln!("output unavailable: {e}");
+                    let what = if music { "music output" } else { "output" };
+                    logln!("{what} unavailable: {e}");
                     last_error = e;
                 }
                 std::thread::sleep(Duration::from_secs(2));

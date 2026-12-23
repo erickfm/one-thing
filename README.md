@@ -3,14 +3,12 @@
 Keeps music out of your Twitch VOD while live viewers still hear it.
 
 A small Windows tray app. Tick the apps that play music. One thing then gives
-your streaming app two sound devices to capture:
+your streaming app a sound device called **sound - main** that carries every
+app except the ticked ones. You put that on the stream and VOD tracks, and add
+your music app as a second source on the stream track only.
 
-- **sound - main**: every app except the ticked ones.
-- **sound - music**: only the ticked ones.
-
-Put "sound - main" on the stream and VOD tracks, and "sound - music" on the
-stream track only. You hear everything as normal, with no added delay; nothing
-about how your apps play sound is changed.
+You hear everything as normal, with no added delay; nothing about how your
+apps play sound is changed.
 
 > **Status: tested automatically, not yet on a streaming PC.** Every build
 > runs an end-to-end check on a Windows build machine with VB-Cable installed
@@ -45,23 +43,31 @@ Twitch VOD track (Settings > Output):
 
 1. **Settings > Audio**: set **Desktop Audio Device** to **Disabled**.
    Otherwise everything is heard twice.
-2. Add two **Audio Output Capture** sources:
-   - **sound - main**, device "sound - main (VB-Audio Virtual Cable)"
-   - **sound - music**, device "sound - music (VB-Audio Virtual Cable)"
+2. Add two sources:
+   - **sound - main**: Audio Output Capture, device
+     "sound - main (VB-Audio Virtual Cable)".
+   - **sound - music**: Application Audio Capture, and pick your music app.
 3. Open **Advanced Audio Settings** (the gear above the mixer):
    | Source | Track 1 (stream) | Track 2 (VOD) |
    |---|---|---|
    | sound - main | on | on |
    | sound - music | on | **off** |
    | Mic | on | on |
-4. Click the tray icon and tick every app that plays music.
+4. Click the tray icon and tick every app that plays music. Tick the same app
+   you picked for "sound - music".
 5. Check it: play only a song and only the "sound - music" meter moves. Play
    a game or a video and only "sound - main" moves. A local recording with
    both tracks shows what each one gets.
 
-One thing renames VB-Cable's devices itself: "CABLE Input" becomes
-"sound - main" and "CABLE In 16ch" becomes "sound - music". (VB-Cable's
-recording device becomes "sound - main + music"; it is not needed.)
+One thing renames VB-Cable's devices to "sound - main" itself and hides
+VB-Cable's spare "16ch" input.
+
+**Why "sound - music" is not a device too:** VB-Cable is one cable, and its
+second input cannot be open at the same time as the first (measured in the
+self-test). If a second virtual cable from VB-Audio (the "Hi-Fi Cable") is
+installed, one thing plays the ticked music apps into it and renames it
+"sound - music", so it can be an Audio Output Capture as well. That path has
+not been tested end to end.
 
 OBS Studio works the same way.
 
@@ -97,10 +103,10 @@ Things to know:
   before it is noticed.
 - **The streaming app itself is never captured**, because its own sources
   already go to both tracks.
-- **Both mixes run roughly 50 to 80 milliseconds late.** If you notice, give
-  the two sources a negative sync offset.
-- **Everything the stream hears now passes through one thing**, music
-  included, so it has to be running while you stream.
+- **"sound - main" runs roughly 50 to 80 milliseconds late.** If you notice,
+  give the source a negative sync offset.
+- **Everything except music reaches the stream through one thing**, so it has
+  to be running while you stream.
 - **If the settings file is damaged**, one thing pauses the mix and asks you
   to tick your music apps again, rather than guess that nothing is music.
 - **This only affects the VOD.** Music played live can still get a DMCA
@@ -151,12 +157,11 @@ redoing if you left it in place.
 
 Windows can capture the audio of one process and the processes it started
 directly ("process loopback"). One thing lists every process with an audio
-session, leaves out the streaming app and itself, and captures each remaining
-app into one of two mixes at 48 kHz stereo: the ticked music apps into the
-music mix, everything else into the main mix. It plays the main mix into
-VB-Cable's first playback device and the music mix into its second. A
-streaming app's Audio Output Capture of each device gets exactly that mix.
-The list is re-checked four times a second.
+session, leaves out the music apps, the streaming app and itself, captures
+each remaining app, mixes them at 48 kHz stereo, and plays the mix into
+VB-Cable. A streaming app's capture of that device gets exactly that mix.
+Music apps are never captured into it in the first place. The list is
+re-checked four times a second.
 
 ## Testing
 
