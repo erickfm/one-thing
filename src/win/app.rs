@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -232,6 +232,77 @@ fn tooltip(view: &View) -> String {
     let state = if view.healthy() { "working" } else { "needs attention" };
     // Windows cuts tray tooltips off at 127 characters.
     format!("{APP_NAME}: {state}\nMusic apps: {music}").chars().take(120).collect()
+}
+
+fn build_tray(view: &View) -> Option<TrayIcon> {
+    TrayIconBuilder::new()
+        .with_menu(Box::new(build_menu(view)))
+        .with_menu_on_left_click(true)
+        .with_tooltip(tooltip(view))
+        .with_icon(icon(view.healthy()))
+        .build()
+        .map_err(|e| logln!("could not create the tray icon: {e}"))
+        .ok()
+}
+
+/// The icon next to the clock. While Windows is still starting, the taskbar
+/// can refuse or lose an icon. The library does not report that, and the app
+/// would then run unseen, so this looks for the icon and adds it again.
+struct TraySlot {
+    icon: Option<TrayIcon>,
+    /// Windows refused a change, so what it shows may be out of date.
+    stale: bool,
+    missing: bool,
+    checked: Instant,
+}
+
+impl TraySlot {
+    const CHECK_EVERY: Duration = Duration::from_secs(2);
+
+    fn new(view: &View) -> TraySlot {
+        TraySlot { icon: build_tray(view), stale: false, missing: false, checked: Instant::now() }
+    }
+
+    fn show(&mut self, before: &View, now: &View) {
+        let Some(tray) = &self.icon else { return };
+        tray.set_menu(Some(Box::new(build_menu(now))));
+        if tray.set_tooltip(Some(tooltip(now))).is_err() {
+            self.stale = true;
+        }
+        if now.healthy() != before.healthy() && tray.set_icon(Some(icon(now.healthy()))).is_err() {
+            self.stale = true;
+        }
+    }
+
+    fn on_taskbar(&self, view: &View) -> bool {
+        // Asking where the icon is changes nothing. If Windows cannot say,
+        // confirm with a change, which only works on an icon that exists.
+        self.icon
+            .as_ref()
+            .is_some_and(|tray| tray.rect().is_some() || tray.set_tooltip(Some(tooltip(view))).is_ok())
+    }
+
+    fn keep_alive(&mut self, view: &View) {
+        if self.checked.elapsed() < Self::CHECK_EVERY {
+            return;
+        }
+        self.checked = Instant::now();
+        if self.on_taskbar(view) && !self.stale {
+            if self.missing {
+                logln!("the tray icon is back");
+                self.missing = false;
+            }
+            return;
+        }
+        if !self.missing {
+            logln!("the tray icon is missing or out of date; adding it again");
+            self.missing = true;
+        }
+        // Take the old one away first.
+        self.icon = None;
+        self.icon = build_tray(view);
+        self.stale = false;
+    }
 }
 
 /// Wait until both outputs have left "starting" (or, with `want_ok`, are
@@ -462,20 +533,7 @@ pub fn run(args: &[String]) {
     TrayIconEvent::set_event_handler(Some(|_event: TrayIconEvent| {}));
 
     let mut view = make_view(&shared, &installing);
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(build_menu(&view)))
-        .with_menu_on_left_click(true)
-        .with_tooltip(tooltip(&view))
-        .with_icon(icon(view.healthy()))
-        .build();
-    let tray = match tray {
-        Ok(tray) => tray,
-        Err(e) => {
-            logln!("could not create the tray icon: {e}");
-            warn_box(&format!("one thing could not create its tray icon: {e}"));
-            return;
-        }
-    };
+    let mut tray = TraySlot::new(&view);
 
     {
         let (shared, installing) = (shared.clone(), installing.clone());
@@ -566,13 +624,10 @@ pub fn run(args: &[String]) {
 
         let now = make_view(&shared, &installing);
         if now != view {
-            tray.set_menu(Some(Box::new(build_menu(&now))));
-            let _ = tray.set_tooltip(Some(tooltip(&now)));
-            if now.healthy() != view.healthy() {
-                let _ = tray.set_icon(Some(icon(now.healthy())));
-            }
+            tray.show(&view, &now);
             view = now;
         }
+        tray.keep_alive(&view);
     }
 
     logln!("quitting");

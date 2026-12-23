@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
     tags: ["v*"]
   pull_request:
 
@@ -30,13 +30,17 @@ jobs:
           path: target/release/one-thing.exe
 
   # Runs the real program against real Windows audio: installs VB-Cable on
-  # the build machine, plays tones, and checks what reaches the cable. It
-  # reports rather than blocks, because it depends on VB-Audio's download.
+  # the build machine, plays tones, and checks what reaches the cable. A
+  # release is only published if this passes.
   audio-test:
     needs: build
     runs-on: windows-latest
-    continue-on-error: true
     timeout-minutes: 15
+    # Two machines at once: one for sound, one for installing and the icon.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [sound, lifecycle]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -100,6 +104,7 @@ jobs:
           Get-PnpDevice -FriendlyName '*Hi-Fi*' -ErrorAction SilentlyContinue | Format-Table Status, Present, Class, FriendlyName -AutoSize | Out-String
 
       - name: Diagnose
+        if: matrix.part == 'sound'
         shell: pwsh
         timeout-minutes: 2
         run: |
@@ -107,6 +112,7 @@ jobs:
           Get-Content diag.txt
 
       - name: Self-test
+        if: matrix.part == 'sound'
         shell: pwsh
         timeout-minutes: 5
         run: |
@@ -128,7 +134,7 @@ jobs:
 
       # The real first-run path: self-install, then a complete uninstall.
       - name: Install and uninstall
-        if: always()
+        if: matrix.part == 'lifecycle'
         shell: pwsh
         timeout-minutes: 8
         run: |
@@ -152,6 +158,34 @@ jobs:
           Check 'Start menu shortcut exists' (Test-Path $link)
           "--- log ---"
           Get-Content "$data\one-thing.log" -ErrorAction SilentlyContinue
+
+          # The icon must survive a taskbar that was not ready for it.
+          function Icons($more) {
+            Start-Process -Wait -FilePath .\one-thing.exe -ArgumentList (@('--icon-check','icon.txt') + $more)
+            Get-Content icon.txt -Raw
+          }
+          "explorer running: $((Get-Process explorer -ErrorAction SilentlyContinue | Measure-Object).Count)"
+          $i = Icons @(); $i
+          Check 'icon is on the taskbar' ($i -match 'icons 1\b')
+          $i = Icons @('remove'); $i
+          Check 'icon was taken away for the test' ($i -match 'icons left 0')
+          Start-Sleep -Seconds 6
+          $i = Icons @(); $i
+          Check 'app put its missing icon back' ($i -match 'icons 1\b')
+          # Signing in: the app starts before there is a taskbar.
+          Get-Process one-thing | Stop-Process -Force
+          taskkill /f /im explorer.exe
+          Start-Sleep -Seconds 1
+          Start-Process -FilePath "$data\one-thing.exe"
+          Start-Sleep -Seconds 8
+          $early = (Get-Process one-thing -ErrorAction SilentlyContinue | Measure-Object).Count
+          if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+          Start-Sleep -Seconds 20
+          $i = Icons @(); $i
+          Check 'app started without a taskbar and stayed running' ($early -eq 1)
+          Check 'icon appeared once the taskbar did' ($i -match 'icons 1\b')
+          "--- log after icon tests ---"
+          Get-Content "$data\one-thing.log" -Tail 12
 
           # Updating: fetch the latest release and let it replace the
           # installed copy while that copy is running.
@@ -190,7 +224,7 @@ jobs:
           if ($failed) { exit 1 }
 
   release:
-    needs: build
+    needs: [build, audio-test]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

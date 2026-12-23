@@ -10,6 +10,7 @@ pub mod log;
 mod procs;
 mod selftest;
 mod song;
+mod traycheck;
 mod update;
 
 use windows::core::HSTRING;
@@ -41,6 +42,11 @@ pub fn run() {
     }
     if let Some(i) = args.iter().position(|a| a == "--tone-orphan") {
         selftest::spawn_orphan_tone(number(i + 1, 5.0), number(i + 2, 440.0), number(i + 3, 0.0));
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--icon-check") {
+        let out = args.get(i + 1).map(String::as_str).unwrap_or("icon.txt");
+        traycheck::run(out, args.iter().any(|a| a == "remove"));
         return;
     }
     if args.iter().any(|a| a == "--uninstall") {
