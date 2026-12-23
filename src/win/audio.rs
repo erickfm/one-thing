@@ -341,7 +341,7 @@ pub fn sessions(cable_prefix: &str, only_default: bool) -> Res<Sessions> {
     for device in &enumerator.get_device_collection(Direction::Render)? {
         let Ok(device) = device else { continue };
         let is_cable =
-            device.get_friendlyname().map(|n| is_any_cable(&n, cable_prefix)).unwrap_or(false);
+            device.get_friendlyname().map(|n| name_matches(&n, cable_prefix) || is_main_cable(&n)).unwrap_or(false);
         if !is_cable && only_default && device.get_id().ok() != default_id {
             continue;
         }
