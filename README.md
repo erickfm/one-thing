@@ -8,13 +8,14 @@ cable as the desktop audio for the Twitch VOD track, and normal Desktop Audio
 for the live track.
 
 - Live viewers hear everything.
-- The VOD gets everything except the ticked apps.
+- The VOD gets every app that is playing audio, except the ticked ones.
 - You hear everything as normal, with no added delay. Nothing about how your
   apps play sound is changed.
 
-> **Status: untested on real hardware.** This was written on a Mac and has only
-> been compiled and unit-tested, not run against real audio. Do a test stream
-> and listen to the VOD before relying on it.
+> **Status: tested automatically, not yet on a streaming PC.** Every build
+> runs an end-to-end check on a Windows build machine with VB-Cable installed
+> (see [Testing](#testing)). It has not been run alongside a game, an encoder
+> and Streamlabs. Do a test stream and listen to the VOD before relying on it.
 
 ## Install
 
@@ -26,8 +27,12 @@ for the live track.
    shows a round icon in the system tray.
 4. It offers to download and install
    [VB-Cable](https://vb-audio.com/Cable/), the free virtual audio device it
-   plays into. Approve the administrator and driver prompts. If the icon does
-   not turn green within a minute, restart Windows.
+   plays into. It checks the download is signed by VB-Audio first. Approve the
+   administrator and driver prompts. If the icon does not turn green within a
+   minute, restart Windows.
+5. **Keep your headphones or speakers as the Windows output device.** If
+   Windows switches the output to "CABLE Input" after the install, switch it
+   back; one thing warns you when this happens.
 
 To update, download the new exe and run it; it replaces the running copy.
 
@@ -62,23 +67,34 @@ audio" on both tracks, and add the music app with Streamlabs' own
 Click the tray icon. Apps that are playing audio are listed; tick the ones
 that are music. The choice is remembered. You can tick more than one.
 
-- **Green icon**: the mix is playing into VB-Cable.
-- **Red icon**: VB-Cable was not found, so the VOD mix is off.
+- **Green icon**: the mix is playing into VB-Cable and nothing is bypassing it.
+- **Red icon**: something needs attention. The second line of the menu says
+  what: VB-Cable is missing or failing, Windows' output device is the cable,
+  a music app is playing straight into the cable, or the mix is paused.
 
 Things to know:
 
 - **An app only appears once it has played some audio.**
 - **Browsers are all or nothing.** Ticking Chrome keeps every tab out of the
   VOD, not just the music tab.
-- **A new app takes up to a second to join the mix.**
+- **A new app takes about a quarter of a second to join the mix.**
+- **Apps on any output device are included**, not only the default one. To
+  send only apps playing on the default device, set `"only_default_device":
+  true` in the settings file.
 - **An app that launched a music app is left out too.** Windows can only
   capture "an app and everything it started", so one thing drops the
-  launcher rather than risk capturing the music. The menu says when this
-  happens. Start the music app from the Start menu to avoid it.
+  launcher rather than risk capturing the music. The same goes for an app
+  that a music app started. The menu says when either happens. Start the
+  music app from the Start menu to avoid it.
+- **A music app opened from an app already in the mix** (a link clicked in a
+  browser, say) can be heard for up to a quarter of a second before it is
+  noticed and its launcher dropped.
 - **The streaming app itself is never captured**, because its own sources
   already go to both tracks.
-- **The VOD's desktop audio runs a few hundredths of a second late.** If you
+- **The VOD's desktop audio runs roughly 50 to 80 milliseconds late.** If you
   notice, give the "VOD desktop audio" source a negative sync offset.
+- **If the settings file is damaged**, one thing pauses the mix and asks you
+  to tick your music apps again, rather than guess that nothing is music.
 - **This only affects the VOD.** Music played live can still get a DMCA
   notice against the live stream.
 
@@ -104,7 +120,8 @@ If several things are playing, the apps ticked as music win.
 - `one-thing.exe --diagnose report.txt` writes the playback devices, the apps
   it can see, and whether Windows per-app capture works on this PC.
 - Settings live in `%LOCALAPPDATA%\one thing\config.json` (`music`, `ignore`,
-  and `output_device`, the start of the playback device name to play into).
+  `only_default_device`, and `output_device`, the start of the playback
+  device name to play into). Quit one thing before editing it by hand.
 
 ## Uninstall
 
@@ -117,9 +134,24 @@ installed apps list.
 Windows can capture the audio of one process and its children ("process
 loopback"). One thing lists every process with an audio session, drops the
 music apps, the streaming app and itself, captures each remaining app, mixes
-them at 48 kHz stereo, and plays the mix into VB-Cable. Because music apps are
-never captured in the first place, a music app restarting cannot leak into
-the mix.
+them at 48 kHz stereo, and plays the mix into VB-Cable. Music apps are never
+captured in the first place, so a music app restarting does not put it in the
+mix. The list is re-checked four times a second.
+
+## Testing
+
+`cargo test` covers the rules for what gets captured, the mixer, and the
+settings file. In addition, every build installs VB-Cable on a Windows build
+machine and runs `one-thing.exe --selftest`, which checks against real
+Windows audio that:
+
+- a tone sent through the mixer arrives on "CABLE Output" at the right level
+  with no dropouts;
+- another app's tone is captured and reaches the mix;
+- the same app, once ticked as music, is silent in the mix.
+
+That machine has no game, encoder or streaming app running, so it does not
+show how the audio holds up under load.
 
 ## Building
 

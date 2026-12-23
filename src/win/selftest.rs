@@ -350,6 +350,43 @@ fn test_orphan_semantics(report: &mut Report) {
         }
         std::thread::sleep(Duration::from_secs(3));
     }
+
+    // The same, but the capture is already running when the grandchild
+    // starts (its parent is alive for a moment, as with an app's updater).
+    let collector = Collector::default();
+    let c = collector.clone();
+    let started = Instant::now();
+    let listener = std::thread::spawn(move || {
+        audio::capture_loop(me, &mut |s| c.push(s), &|| started.elapsed() >= Duration::from_secs(5))
+            .map_err(|e| e.to_string())
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    if let Ok(mut middle) = spawn("--tone-orphan", "3.5") {
+        let _ = middle.wait();
+    }
+    let result = listener.join().unwrap_or_else(|_| Err("capture thread crashed".into()));
+    let samples = collector.take();
+    // Listen to seconds 2.5 to 4, when the tone is certainly playing.
+    let (from, to) = (SAMPLE_RATE * 5 / 2, SAMPLE_RATE * 4);
+    match result {
+        Ok(_) if samples.len() >= to => {
+            let level = tone_level(&samples[from..to], FREQ, SR);
+            let answer = if level > HEARD {
+                "YES, it is captured"
+            } else if level < SILENT {
+                "NO, it is not captured"
+            } else {
+                "UNCLEAR"
+            };
+            report.line(
+                "INFO",
+                "running tree capture picks up a grandchild started through a short-lived parent",
+                &format!("{answer} (tone level {level:.4})"),
+            );
+        }
+        Ok(_) => report.line("INFO", "running-capture orphan test", "too little audio captured"),
+        Err(e) => report.line("INFO", "running-capture orphan test", &format!("could not test: {e}")),
+    }
 }
 
 pub fn run(out_path: &str) {
