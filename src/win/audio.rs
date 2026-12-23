@@ -187,6 +187,12 @@ fn is_main_cable(name: &str) -> bool {
     name.contains(CABLE_MAKER) && !name.contains("16")
 }
 
+/// Is this the device named by `prefix`? "CABLE Input" and "CABLE Output"
+/// also mean VB-Cable's devices after they have been renamed.
+fn is_output_cable(name: &str, prefix: &str) -> bool {
+    name_matches(name, prefix) || (prefix.to_lowercase().starts_with("cable") && is_main_cable(name))
+}
+
 pub fn find_device(prefix: &str, direction: Direction) -> Res<Option<Device>> {
     let enumerator = DeviceEnumerator::new()?;
     let mut renamed = None;
@@ -196,8 +202,7 @@ pub fn find_device(prefix: &str, direction: Direction) -> Res<Option<Device>> {
         if name_matches(&name, prefix) {
             return Ok(Some(device));
         }
-        // "CABLE Input" and "CABLE Output" also mean the renamed devices.
-        if prefix.to_lowercase().starts_with("cable") && is_main_cable(&name) {
+        if is_output_cable(&name, prefix) {
             renamed = Some(device);
         }
     }
@@ -341,7 +346,7 @@ pub fn sessions(cable_prefix: &str, only_default: bool) -> Res<Sessions> {
     for device in &enumerator.get_device_collection(Direction::Render)? {
         let Ok(device) = device else { continue };
         let is_cable =
-            device.get_friendlyname().map(|n| name_matches(&n, cable_prefix) || is_main_cable(&n)).unwrap_or(false);
+            device.get_friendlyname().map(|n| is_output_cable(&n, cable_prefix)).unwrap_or(false);
         if !is_cable && only_default && device.get_id().ok() != default_id {
             continue;
         }
