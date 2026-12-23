@@ -61,14 +61,16 @@ pub fn play_tone(secs: f32, freq: f32) -> audio::Res<()> {
     Ok(())
 }
 
-/// `--tone-orphan <seconds> [freq]`: start a tone in a child process, then
-/// exit at once, leaving the child without a living parent.
-pub fn spawn_orphan_tone(secs: f32, freq: f32) {
+/// `--tone-orphan <seconds> [freq] [linger]`: start a tone in a child
+/// process, then exit after `linger` seconds, leaving the child without a
+/// living parent.
+pub fn spawn_orphan_tone(secs: f32, freq: f32, linger: f32) {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe)
             .args(["--tone", &secs.to_string(), &freq.to_string()])
             .spawn();
     }
+    std::thread::sleep(Duration::from_secs_f32(linger));
 }
 
 /// Left-channel samples collected from some audio source.
@@ -193,14 +195,20 @@ fn test_cable_round_trip(report: &mut Report) {
     let window = SAMPLE_RATE / 10;
     let levels: Vec<f32> = samples.chunks_exact(window).map(|w| tone_level(w, FREQ, SR)).collect();
     let weakest = levels.iter().copied().fold(f32::MAX, f32::min);
-    let weak_slices = levels.iter().filter(|l| **l < 0.8 * level).count();
+    let weak: Vec<String> = levels
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| **l < 0.8 * level)
+        .map(|(i, l)| format!("#{i}={l:.3}"))
+        .collect();
+    let weak_slices = weak.len();
     let stats = stream.stats();
     report.check(
         NAME,
         level > HEARD && stats.underruns == 0 && stats.trims == 0 && weak_slices == 0,
         &format!(
             "tone level {level:.3} (sent {TONE_AMPLITUDE}), weakest 100 ms slice {weakest:.3}, \
-             {weak_slices}/{} slices weak, {stats:?}",
+             {weak_slices}/{} slices weak {weak:?}, {stats:?}",
             levels.len()
         ),
     );
@@ -386,6 +394,50 @@ fn test_orphan_semantics(report: &mut Report) {
         }
         Ok(_) => report.line("INFO", "running-capture orphan test", "too little audio captured"),
         Err(e) => report.line("INFO", "running-capture orphan test", &format!("could not test: {e}")),
+    }
+    std::thread::sleep(Duration::from_secs(1));
+
+    // Last case: the grandchild is already playing, and being captured,
+    // when its parent exits. Is it dropped from the capture?
+    let collector = Collector::default();
+    let c = collector.clone();
+    let started = Instant::now();
+    let listener = std::thread::spawn(move || {
+        audio::capture_loop(me, &mut |s| c.push(s), &|| started.elapsed() >= Duration::from_secs(7))
+            .map_err(|e| e.to_string())
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    // Tone for 6 s; the middle process stays alive for the first 3 s.
+    let middle = std::process::Command::new(&exe)
+        .args(["--tone-orphan", "6", &FREQ.to_string(), "3"])
+        .spawn();
+    if let Ok(mut middle) = middle {
+        let _ = middle.wait();
+    }
+    let result = listener.join().unwrap_or_else(|_| Err("capture thread crashed".into()));
+    let samples = collector.take();
+    // Parent alive: seconds 2 to 3. Parent gone: seconds 5 to 6.
+    match result {
+        Ok(_) if samples.len() >= SAMPLE_RATE * 6 => {
+            let before = tone_level(&samples[SAMPLE_RATE * 2..SAMPLE_RATE * 3], FREQ, SR);
+            let after = tone_level(&samples[SAMPLE_RATE * 5..SAMPLE_RATE * 6], FREQ, SR);
+            let answer = if before < HEARD {
+                "UNCLEAR, it was never captured"
+            } else if after > HEARD {
+                "NO, it stays in the capture"
+            } else if after < SILENT {
+                "YES, it is dropped"
+            } else {
+                "UNCLEAR"
+            };
+            report.line(
+                "INFO",
+                "a grandchild already being captured is dropped when its parent exits",
+                &format!("{answer} (tone level {before:.4} with parent alive, {after:.4} after)"),
+            );
+        }
+        Ok(_) => report.line("INFO", "late-orphan test", "too little audio captured"),
+        Err(e) => report.line("INFO", "late-orphan test", &format!("could not test: {e}")),
     }
 }
 

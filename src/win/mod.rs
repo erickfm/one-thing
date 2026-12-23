@@ -38,7 +38,7 @@ pub fn run() {
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--tone-orphan") {
-        selftest::spawn_orphan_tone(number(i + 1, 5.0), number(i + 2, 440.0));
+        selftest::spawn_orphan_tone(number(i + 1, 5.0), number(i + 2, 440.0), number(i + 3, 0.0));
         return;
     }
     if args.iter().any(|a| a == "--song") {
