@@ -7,14 +7,16 @@ use std::time::Duration;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER,
-    REG_DWORD, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const APPROVED_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 const RUN_VALUE: &str = "one thing";
 const QUIT_EVENT: &str = "Local\\one-thing-quit";
 /// Where Windows keeps its "Installed apps" list for this user.
@@ -63,18 +65,28 @@ pub fn ensure_installed() -> bool {
     if same_file(&current, &target) {
         return false;
     }
-    let first_install = !target.exists();
+    // An uninstall can leave the exe behind if it was in use, so the entry in
+    // the installed-apps list decides, not the file.
+    let first_install = !target.exists() || !key_exists(UNINSTALL_KEY);
     if let Some(dir) = target.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    ask_running_copy_to_quit();
+    // Copy next to the old one first and then swap, so that being switched
+    // off half-way cannot leave a damaged program behind.
+    let fresh = target.with_extension("new");
     let mut copied = false;
-    for _ in 0..40 {
-        if std::fs::copy(&current, &target).is_ok() {
-            copied = true;
-            break;
+    if let Err(e) = std::fs::copy(&current, &fresh) {
+        logln!("could not write {}: {e}", fresh.display());
+    } else {
+        ask_running_copy_to_quit();
+        for _ in 0..40 {
+            if std::fs::rename(&fresh, &target).is_ok() {
+                copied = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let _ = std::fs::remove_file(&fresh);
     }
     if !copied {
         logln!("could not copy to {}; running from {}", target.display(), current.display());
@@ -93,7 +105,60 @@ pub fn ensure_installed() -> bool {
     }
 }
 
+fn key_exists(key: &str) -> bool {
+    let mut handle = HKEY::default();
+    unsafe {
+        let found = RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(key), None, KEY_READ, &mut handle).is_ok();
+        if found {
+            let _ = RegCloseKey(handle);
+        }
+        found
+    }
+}
+
+/// Task Manager's Startup page switches a program off by a note here, leaving
+/// the Run entry in place. An odd first byte means off.
+fn switched_off_in_task_manager() -> bool {
+    let mut data = [0u8; 64];
+    let mut size = data.len() as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(APPROVED_KEY),
+            &HSTRING::from(RUN_VALUE),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .is_ok()
+            && size > 0
+            && data[0] % 2 == 1
+    }
+}
+
+fn clear_task_manager_switch() {
+    let value = HSTRING::from(RUN_VALUE);
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(APPROVED_KEY), PCWSTR(value.as_ptr()));
+    }
+}
+
+/// Will Windows really start this program at sign-in?
 pub fn autostart_enabled() -> bool {
+    autostart_registered() && !switched_off_in_task_manager()
+}
+
+/// The same in words, for the log.
+pub fn autostart_state() -> &'static str {
+    match (autostart_registered(), switched_off_in_task_manager()) {
+        (false, _) => "no",
+        (true, true) => "no, switched off in Task Manager",
+        (true, false) => "yes",
+    }
+}
+
+fn autostart_registered() -> bool {
     unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -116,6 +181,9 @@ pub fn set_autostart(enabled: bool) {
     } else {
         std::env::current_exe().unwrap_or(installed)
     };
+    if enabled {
+        clear_task_manager_switch();
+    }
     set_autostart_for(&exe, enabled);
 }
 
@@ -149,9 +217,34 @@ fn set_reg_number(key: &str, name: &str, value: u32) {
     }
 }
 
+fn run_entry() -> Option<String> {
+    let mut text = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&text) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(RUN_KEY),
+            &HSTRING::from(RUN_VALUE),
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+    }
+    let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+    Some(String::from_utf16_lossy(&text[..end]))
+}
+
 fn set_autostart_for(exe: &std::path::Path, enabled: bool) {
     if enabled {
-        set_reg_string(RUN_KEY, RUN_VALUE, &format!("\"{}\"", exe.display()));
+        // Windows asks programs not to write here while it is starting them,
+        // so leave an entry that is already right alone.
+        let wanted = format!("\"{}\"", exe.display());
+        if run_entry().as_deref() != Some(wanted.as_str()) {
+            set_reg_string(RUN_KEY, RUN_VALUE, &wanted);
+        }
     } else {
         unsafe {
             let value = HSTRING::from(RUN_VALUE);
@@ -175,7 +268,7 @@ pub fn register() {
     }
     // Earlier versions registered the downloaded file to start with Windows.
     // Point it at the installed copy.
-    if autostart_enabled() {
+    if autostart_registered() {
         set_autostart_for(&exe, true);
     }
     let exe_text = exe.display().to_string();
@@ -241,6 +334,7 @@ pub fn uninstall(args: &[String]) {
     std::thread::sleep(Duration::from_secs(2));
 
     set_autostart_for(&installed_exe(), false);
+    clear_task_manager_switch();
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY));
     }
@@ -260,23 +354,47 @@ pub fn uninstall(args: &[String]) {
     }
     crate::win::cable::clean_temp();
 
-    // This exe lives in the folder being removed, so hand the deletion to a
-    // command that runs after we have exited.
+    // This exe lives in the folder being removed and cannot be deleted while
+    // it runs, but it can be moved. Then the folder goes now, however long
+    // the message below stays open.
     let dir = data_dir();
+    let parked = std::env::temp_dir().join(format!("one-thing-removed-{}.exe", std::process::id()));
+    let _ = std::env::set_current_dir(std::env::temp_dir());
     if dir.ends_with("one thing") {
-        use std::os::windows::process::CommandExt;
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        let _ = std::process::Command::new(PathBuf::from(root).join("System32\\cmd.exe"))
-            .raw_arg(format!("/c ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display()))
-            .current_dir(std::env::temp_dir())
-            .creation_flags(0x0800_0000)
-            .spawn();
+        let _ = std::fs::rename(installed_exe(), &parked);
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if dir.exists() {
+            logln!("could not remove {} yet; leaving it to a later command", dir.display());
+        }
     }
+    let leftover = dir.ends_with("one thing") && dir.exists();
 
     if !quiet {
         crate::win::info_box(&format!(
             "one thing has been removed.{restart}\n\n\
              In Streamlabs, set Desktop Audio Device back to Default and remove the two \"sound -\" sources."
         ));
+    }
+
+    // What is left goes once this program has exited. The folder only if it
+    // could not go above and has not been installed into again since.
+    let folder = if leftover && !key_exists(UNINSTALL_KEY) {
+        format!(" & rmdir /s /q \"{}\"", dir.display())
+    } else {
+        String::new()
+    };
+    {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let _ = std::process::Command::new(PathBuf::from(root).join("System32\\cmd.exe"))
+            .raw_arg(format!("/c ping -n 4 127.0.0.1 >nul & del /q \"{}\"{folder}", parked.display()))
+            .current_dir(std::env::temp_dir())
+            .creation_flags(0x0800_0000)
+            .spawn();
     }
 }

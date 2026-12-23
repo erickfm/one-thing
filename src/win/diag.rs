@@ -49,6 +49,7 @@ pub fn run(out_path: &str) {
         }
     };
     let _ = writeln!(out, "music apps: {:?}", config.music);
+    let _ = writeln!(out, "starts with Windows: {}", crate::win::install::autostart_state());
 
     probe_formats(&mut out);
     for (label, direction) in [("playback", Direction::Render), ("recording", Direction::Capture)] {

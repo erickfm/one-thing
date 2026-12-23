@@ -1,6 +1,7 @@
 //! Capturing apps and playing the mix into the cable.
 
 use crate::config::Config;
+use crate::devices::{Keeper, Present};
 use crate::logln;
 use crate::mixer::{Mixer, StreamBuf, CHANNELS, SAMPLE_RATE};
 use crate::plan;
@@ -230,8 +231,9 @@ fn is_output_cable(name: &str, prefix: &str) -> bool {
 pub fn find_music_device() -> Res<Option<Device>> {
     let enumerator = DeviceEnumerator::new()?;
     for device in &enumerator.get_device_collection(Direction::Render)? {
-        let device = device?;
-        if is_music_cable(&device.get_friendlyname()?) {
+        // One unreadable device must not hide the others.
+        let Ok(device) = device else { continue };
+        if device.get_friendlyname().is_ok_and(|name| is_music_cable(&name)) {
             return Ok(Some(device));
         }
     }
@@ -242,8 +244,8 @@ pub fn find_device(prefix: &str, direction: Direction) -> Res<Option<Device>> {
     let enumerator = DeviceEnumerator::new()?;
     let mut renamed = None;
     for device in &enumerator.get_device_collection(direction)? {
-        let device = device?;
-        let name = device.get_friendlyname()?;
+        let Ok(device) = device else { continue };
+        let Ok(name) = device.get_friendlyname() else { continue };
         if name_matches(&name, prefix) {
             return Ok(Some(device));
         }
@@ -387,27 +389,26 @@ fn real_devices(direction: Direction, cable_prefix: &str) -> Vec<String> {
     ids
 }
 
-/// Windows made VB-Cable the default device: move the default back to a real
-/// one. For playback any real device beats the cable (she hears it at once
-/// and can change it). For the microphone only an unambiguous choice is
-/// made, since a wrong microphone would go unnoticed.
-fn move_defaults_off_cable(found: &Sessions, cable_prefix: &str) {
-    if found.cable_is_default {
-        if let Some(id) = real_devices(Direction::Render, cable_prefix).first() {
-            logln!("Windows' output was VB-Cable; switching it to a real device");
-            crate::win::defaults::make_default(id);
-        }
+/// Keep Windows' default devices off the cables. Returns whether a cable is
+/// the default for (output, microphone) in any of its uses.
+fn keep_defaults(keeper: &mut Keeper, cable_prefix: &str) -> (bool, bool) {
+    let current = crate::win::defaults::current();
+    let cables: HashSet<String> = [Direction::Render, Direction::Capture]
+        .into_iter()
+        .flat_map(cable_devices)
+        .map(|(id, _)| id)
+        .collect();
+    let outputs = real_devices(Direction::Render, cable_prefix);
+    let mics = real_devices(Direction::Capture, cable_prefix);
+    let present = Present { current: &current, cables: &cables, outputs: &outputs, mics: &mics };
+    for (slot, id) in keeper.step(Instant::now(), &present) {
+        crate::win::defaults::set_slot(slot, &id);
     }
-    if found.cable_is_default_mic {
-        let mics = real_devices(Direction::Capture, cable_prefix);
-        if let [id] = mics.as_slice() {
-            logln!("Windows' microphone was VB-Cable; switching it to the real one");
-            crate::win::defaults::make_default(id);
-        }
-    }
+    let on_cable = |slots: &[Option<String>]| slots.iter().flatten().any(|id| cables.contains(id));
+    (on_cable(&current[..3]), on_cable(&current[3..]))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Sessions {
     /// Processes with an audio session on a real playback device.
     pub pids: Vec<u32>,
@@ -485,10 +486,10 @@ pub fn pump_capture(
     let mut stats = CaptureStats::default();
     let mut first_packet = true;
     while !should_stop() {
-        // A timeout just means nothing is playing; keep waiting.
-        if event.wait_for_event(200).is_err() {
-            continue;
-        }
+        // A timeout usually just means nothing is playing. Ask the stream
+        // anyway: one that has died (the sound service restarted, the PC
+        // slept) goes quiet too, and only says so when asked.
+        let _ = event.wait_for_event(200);
         while capture.get_next_packet_size()?.unwrap_or(0) > 0 {
             let info = capture.read_from_device_to_deque(&mut bytes)?;
             // The first packet of a stream is always marked as a break.
@@ -538,18 +539,26 @@ struct Capture {
     name: String,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    /// Set once Windows has actually started the stream.
+    live: Arc<AtomicBool>,
     buf: Arc<StreamBuf>,
     started: Instant,
 }
 
+/// Windows can fail to answer a request to capture, for good. Ask again
+/// after this long.
+const START_LIMIT: Duration = Duration::from_secs(10);
+
 fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>, music: bool) -> Capture {
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
+    let live = Arc::new(AtomicBool::new(false));
     let buf = shared.mixer_for(music).add();
     let capture = Capture {
         name: name.clone(),
         stop: stop.clone(),
         done: done.clone(),
+        live: live.clone(),
         buf: buf.clone(),
         started: Instant::now(),
     };
@@ -560,6 +569,8 @@ fn spawn_capture(pid: u32, name: String, shared: &Arc<Shared>, music: bool) -> C
         logln!("capture start: {name} (pid {pid})");
         pro_audio_priority();
         let should_stop = || {
+            // First asked once the stream is running.
+            live.store(true, Ordering::Relaxed);
             stop.load(Ordering::Relaxed)
                 || shared.quit.load(Ordering::Relaxed)
                 || shared.generation.load(Ordering::Relaxed) != generation
@@ -590,9 +601,14 @@ fn manage(shared: &Arc<Shared>) {
     let mut retry_at: HashMap<(u32, u64, bool), Instant> = HashMap::new();
     // Proper app names, looked up once per exe name (None = has none).
     let mut labels: HashMap<String, Option<String>> = HashMap::new();
-    let mut defaults_fixed_at: Option<Instant> = None;
+    let mut keeper = Keeper::new(lock(&shared.config).usual_devices.clone());
+    let mut defaults_checked: Option<Instant> = None;
+    let (mut cable_is_default, mut cable_is_default_mic) = (false, false);
+    let mut listing_failed = false;
+    let mut last_found = Sessions::default();
     // Renaming VB-Cable's devices: a few tries, then leave them be.
-    let mut naming_tries = 0;
+    let mut naming_tries = 0u32;
+    let mut naming_tried: Option<Instant> = None;
     let mut named_at: Option<Instant> = None;
     let mut logged_underruns = 0u64;
     let mut last_stats_log = Instant::now();
@@ -610,45 +626,57 @@ fn manage(shared: &Arc<Shared>) {
         let paused = shared.paused.load(Ordering::Relaxed);
         let procs = procs::snapshot();
         let found = match sessions(&prefix, only_default) {
-            Ok(s) => s,
+            Ok(s) => {
+                listing_failed = false;
+                s
+            }
             Err(e) => {
-                logln!("could not list audio sessions: {e}");
-                Sessions::default()
+                if !listing_failed {
+                    logln!("could not list audio sessions: {e}");
+                    listing_failed = true;
+                }
+                // Carry on with what was playing a moment ago.
+                last_found
             }
         };
+        last_found = found.clone();
         // The self-test runs without a settings file and must not have its
         // devices changed under it.
         let real_run = !shared.config_path.as_os_str().is_empty();
         if real_run
-            && lock(&shared.status).output == Output::Ok
+            && matches!(lock(&shared.status).output, Output::Ok | Output::Error)
             && named_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))
         {
             named_at = Some(Instant::now());
-            if naming_tries < 3 {
+            // A few tries, then only now and then for a device added later.
+            if naming_tries < 3 || naming_tried.is_none_or(|at| at.elapsed() > Duration::from_secs(600)) {
+                naming_tried = Some(Instant::now());
                 let (_, hidden) = name_cable_devices(true);
                 naming_tries += 1;
                 if let Some(id) = hidden {
                     let mut config = lock(&shared.config);
                     config.hidden_device = Some(id);
-                    let _ = config.save(&shared.config_path);
+                    if !shared.paused.load(Ordering::Relaxed) {
+                        let _ = config.save(&shared.config_path);
+                    }
                 }
                 // Names take a moment to show.
                 std::thread::sleep(Duration::from_millis(300));
             }
             let pending = !names_ok();
-            if pending {
-                // A device installed later gets another go.
-                naming_tries = naming_tries.min(2);
-            }
             lock(&shared.status).names_pending = pending && naming_tries >= 2;
         }
-        // Retried now and then, in case Windows switches it again.
-        if real_run
-            && (found.cable_is_default || found.cable_is_default_mic)
-            && defaults_fixed_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))
-        {
-            defaults_fixed_at = Some(Instant::now());
-            move_defaults_off_cable(&found, &prefix);
+        if !real_run {
+            cable_is_default = found.cable_is_default;
+            cable_is_default_mic = found.cable_is_default_mic;
+        } else if defaults_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            defaults_checked = Some(Instant::now());
+            (cable_is_default, cable_is_default_mic) = keep_defaults(&mut keeper, &prefix);
+            let mut config = lock(&shared.config);
+            if config.usual_devices != keeper.usual && !paused {
+                config.usual_devices = keeper.usual.clone();
+                let _ = config.save(&shared.config_path);
+            }
         }
         let mut plan = plan::plan(&procs, &found.pids, &music, &ignore, self_pid);
         // Music is only captured when there is a device to play it into.
@@ -679,7 +707,11 @@ fn manage(shared: &Arc<Shared>) {
         // Stop what is no longer wanted. Taking the stream out of the mixer
         // first silences it at once; the thread then winds down by itself.
         captures.retain(|key, c| {
-            let finished = c.done.load(Ordering::Relaxed);
+            let stuck = !c.live.load(Ordering::Relaxed) && c.started.elapsed() > START_LIMIT;
+            let finished = c.done.load(Ordering::Relaxed) || stuck;
+            if stuck && wanted.contains_key(key) {
+                logln!("capture did not start: {} (pid {}); trying again", c.name, key.0);
+            }
             if wanted.contains_key(key) && !finished {
                 return true;
             }
@@ -688,7 +720,7 @@ fn manage(shared: &Arc<Shared>) {
             if finished && wanted.contains_key(key) {
                 // It died while still wanted: Windows refused or the stream
                 // broke. Try again, but not in a tight loop.
-                let wait = if c.started.elapsed() < Duration::from_secs(5) { 10 } else { 1 };
+                let wait = if stuck { 30 } else if c.started.elapsed() < Duration::from_secs(5) { 10 } else { 1 };
                 retry_at.insert(*key, Instant::now() + Duration::from_secs(wait));
             }
             false
@@ -722,8 +754,8 @@ fn manage(shared: &Arc<Shared>) {
                 .filter_map(|name| Some((name.clone(), labels.get(name)?.clone()?)))
                 .collect();
             status.paused = paused;
-            status.cable_is_default = found.cable_is_default;
-            status.cable_is_default_mic = found.cable_is_default_mic;
+            status.cable_is_default = cable_is_default;
+            status.cable_is_default_mic = cable_is_default_mic;
             status.apps = plan.apps;
             status.skipped = plan.skipped;
             status.under_music = plan.under_music;

@@ -6,9 +6,9 @@ use crate::logln;
 use crate::song::{line, pick, Track, NOTHING};
 use crate::util::{lock, write_atomic};
 use crate::win::audio::Shared;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
@@ -19,7 +19,10 @@ use windows::Win32::System::Console::{
 
 /// A media app that never answers must not hang MixItUp or the tray app.
 const TIMEOUT: Duration = Duration::from_secs(3);
-static LOOKUP_RUNNING: AtomicBool = AtomicBool::new(false);
+/// When the lookup now under way began.
+static LOOKUP: Mutex<Option<Instant>> = Mutex::new(None);
+/// After this long a stuck lookup is given up on and a new one may start.
+const GIVE_UP: Duration = Duration::from_secs(30);
 
 fn tracks_blocking() -> windows::core::Result<Vec<Track>> {
     let manager = SessionManager::RequestAsync()?.join()?;
@@ -50,14 +53,18 @@ fn tracks_blocking() -> windows::core::Result<Vec<Track>> {
 /// Everything Windows' media controls know about, or an error message.
 /// Gives up after a few seconds.
 pub fn tracks() -> Result<Vec<Track>, String> {
-    if LOOKUP_RUNNING.swap(true, Ordering::SeqCst) {
-        return Err("the previous lookup has not finished".to_string());
+    {
+        let mut running = lock(&LOOKUP);
+        if running.is_some_and(|since| since.elapsed() < GIVE_UP) {
+            return Err("the previous lookup has not finished".to_string());
+        }
+        *running = Some(Instant::now());
     }
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = wasapi::initialize_mta();
         let result = tracks_blocking().map_err(|e| e.to_string());
-        LOOKUP_RUNNING.store(false, Ordering::SeqCst);
+        *lock(&LOOKUP) = None;
         let _ = tx.send(result);
     });
     rx.recv_timeout(TIMEOUT).unwrap_or_else(|_| Err("Windows did not answer in time".to_string()))

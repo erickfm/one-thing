@@ -21,7 +21,7 @@ const SLOTS: [(EDataFlow, ERole, &str); 6] = [
 ];
 
 /// The device id in each default slot, in `SLOTS` order.
-pub type Defaults = [Option<String>; 6];
+pub type Defaults = crate::devices::Slots;
 
 fn enumerator() -> Option<IMMDeviceEnumerator> {
     unsafe {
@@ -141,12 +141,12 @@ pub fn set_visible(id: &str, visible: bool) -> windows::core::Result<()> {
     })
 }
 
-/// Make a device the default for everything (sound, media and calls).
-pub fn make_default(id: &str) {
-    for role in [eConsole, eMultimedia, eCommunications] {
-        if let Err(e) = set_default(id, role) {
-            logln!("could not change the default device: {e}");
-        }
+/// Make a device the default for one of the slots.
+pub fn set_slot(slot: usize, id: &str) {
+    let (_, role, what) = SLOTS[slot];
+    match set_default(id, role) {
+        Ok(()) => logln!("Windows' default {what} was not the usual device; changed it to {id}"),
+        Err(e) => logln!("could not change the default {what}: {e}"),
     }
 }
 

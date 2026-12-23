@@ -35,7 +35,7 @@ jobs:
   audio-test:
     needs: build
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     # Two machines at once: one for sound, one for installing and the icon.
     strategy:
       fail-fast: false
@@ -187,6 +187,82 @@ jobs:
           "--- log after icon tests ---"
           Get-Content "$data\one-thing.log" -Tail 12
 
+          # A second start must not get in the way of later ones.
+          Add-Type -TypeDefinition @'
+          using System; using System.Runtime.InteropServices;
+          public static class Box {
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+            public static IntPtr Of(int pid) {
+              IntPtr h = IntPtr.Zero;
+              while ((h = FindWindowEx(IntPtr.Zero, h, "#32770", "one thing")) != IntPtr.Zero) {
+                uint owner; GetWindowThreadProcessId(h, out owner);
+                if (owner == pid) return h;
+              }
+              return IntPtr.Zero;
+            }
+            // 6 is Yes; 0 closes the box.
+            public static bool Press(int pid, int button) {
+              IntPtr h = Of(pid);
+              if (h == IntPtr.Zero) return false;
+              return button == 0 ? PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero) : PostMessage(h, 0x111, (IntPtr)button, IntPtr.Zero);
+            }
+          }
+          '@
+          $first = Get-Process one-thing
+          $second = Start-Process -FilePath "$data\one-thing.exe" -PassThru
+          Start-Sleep -Seconds 3
+          Check 'a second start says it is already running' ([Box]::Of($second.Id) -ne [IntPtr]::Zero)
+          $first | Stop-Process -Force
+          Start-Sleep -Seconds 1
+          $third = Start-Process -FilePath "$data\one-thing.exe" -PassThru
+          Start-Sleep -Seconds 5
+          Check 'starts again although that message is still open' ((-not $third.HasExited) -and (Icons @()) -match 'icons 1\b')
+          $second | Stop-Process -Force
+
+          # Uninstall by hand, leave the closing message open, install again.
+          $un = Start-Process -FilePath "$data\one-thing.exe" -ArgumentList '--uninstall' -PassThru
+          Start-Sleep -Seconds 3
+          Check 'uninstall asked first' ([Box]::Press($un.Id, 6))
+          Start-Sleep -Seconds 15
+          Check 'closing message is open' ([Box]::Of($un.Id) -ne [IntPtr]::Zero)
+          Check 'folder is gone while the message is open' (-not (Test-Path $data))
+          Check 'start entry is gone' ($null -eq (Get-ItemProperty $run -ErrorAction SilentlyContinue).'one thing')
+          Start-Process -FilePath .\one-thing.exe
+          Start-Sleep -Seconds 12
+          Check 'reinstall starts with Windows again' ((Get-ItemProperty $run -ErrorAction SilentlyContinue).'one thing' -like '*one-thing.exe*')
+          [Box]::Press($un.Id, 0) | Out-Null
+          Start-Sleep -Seconds 8
+          Check 'closing the old message leaves the new install alone' ((Test-Path "$data\one-thing.exe") -and (Get-Process one-thing -ErrorAction SilentlyContinue))
+
+          # Older versions left the exe behind with nothing registered.
+          Get-Process one-thing | Stop-Process -Force
+          Remove-ItemProperty $run -Name 'one thing'
+          Remove-Item $apps -Recurse
+          Start-Process -FilePath .\one-thing.exe
+          Start-Sleep -Seconds 12
+          Check 'installing over a half-removed copy starts with Windows' ((Get-ItemProperty $run -ErrorAction SilentlyContinue).'one thing' -like '*one-thing.exe*')
+
+          # What Windows itself will run at sign-in, run as it is written.
+          Get-Process one-thing | Stop-Process -Force
+          $command = (Get-ItemProperty $run).'one thing'
+          "start entry: $command"
+          cmd /c "start `"`" $command"
+          Start-Sleep -Seconds 6
+          Check 'the start entry itself starts the app' ((Icons @()) -match 'icons 1\b')
+
+          # Switched off on Task Manager's Startup page.
+          $approved = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+          New-Item $approved -Force | Out-Null
+          foreach ($case in @(@(3, 'no, switched off in Task Manager'), @(2, 'yes'))) {
+            New-ItemProperty $approved -Name 'one thing' -PropertyType Binary -Value ([byte[]](,$case[0] + ,0 * 11)) -Force | Out-Null
+            Start-Process -Wait -FilePath .\one-thing.exe -ArgumentList '--diagnose','start.txt'
+            $line = Get-Content start.txt | Where-Object { $_ -like 'starts with Windows*' }
+            Check "Task Manager switch $($case[0]) is read ($line)" ($line -eq "starts with Windows: $($case[1])")
+          }
+          Remove-ItemProperty $approved -Name 'one thing'
+
           # Updating: fetch the latest release and let it replace the
           # installed copy while that copy is running.
           Start-Process -Wait -FilePath "$data\one-thing.exe" -ArgumentList '--check-update','update.txt'
@@ -204,6 +280,12 @@ jobs:
           Check 'tray app is running again after the update' ((Get-Process one-thing -ErrorAction SilentlyContinue | Measure-Object).Count -ge 1)
           "--- log after update ---"
           Get-Content "$data\one-thing.log" -Tail 12 -ErrorAction SilentlyContinue
+
+          # From the released version to this one, as her PC will do it.
+          Start-Process -FilePath .\one-thing.exe
+          Start-Sleep -Seconds 12
+          Check 'released version was replaced by this build' ((Get-FileHash "$data\one-thing.exe").Hash -eq (Get-FileHash .\one-thing.exe).Hash)
+          Check 'this build runs after replacing it' ((Icons @()) -match 'icons 1\b')
 
           $p = Start-Process -FilePath "$data\one-thing.exe" -ArgumentList '--uninstall','--quiet','--remove-cable' -PassThru
           if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "uninstall did not finish" }

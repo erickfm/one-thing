@@ -32,6 +32,9 @@ pub struct Config {
     /// VB-Cable's spare "16ch" device, hidden so it cannot be picked by
     /// mistake. Remembered so uninstall can show it again.
     pub hidden_device: Option<String>,
+    /// Her usual default sound devices, to go back to if Windows makes a
+    /// cable the default.
+    pub usual_devices: crate::devices::Slots,
 }
 
 impl Default for Config {
@@ -56,6 +59,7 @@ impl Default for Config {
             installed_music_cable: false,
             asked_music_cable: false,
             hidden_device: None,
+            usual_devices: Default::default(),
         }
     }
 }
@@ -75,7 +79,19 @@ impl Config {
     /// exists but cannot be understood is an error: guessing "no music apps"
     /// would send music to the VOD.
     pub fn load(path: &Path) -> Result<Config, String> {
-        let text = match std::fs::read_to_string(path) {
+        // Right after sign-in another program (antivirus, a backup) can have
+        // the file open. That passes; it does not mean it is damaged.
+        let mut read = std::fs::read_to_string(path);
+        for _ in 0..20 {
+            match &read {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::InvalidData => {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    read = std::fs::read_to_string(path);
+                }
+                _ => break,
+            }
+        }
+        let text = match read {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
             Err(e) => return Err(format!("could not read {}: {e}", path.display())),

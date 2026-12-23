@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, SetTimer, TranslateMessage, MSG,
@@ -374,7 +374,13 @@ fn first_run(shared: Arc<Shared>, installing: Arc<AtomicBool>, installed: bool, 
         warn_box("one thing lost its settings and has paused. Tick your music apps again, then choose Resume in its menu.");
         return;
     }
-    let (main, music) = wait_for_outputs(&shared, Duration::from_secs(8), false);
+    // Right after sign-in the drivers' devices can be late. Only a fresh
+    // install takes "not there" at its word quickly.
+    let (main, music) = if installed {
+        wait_for_outputs(&shared, Duration::from_secs(8), false)
+    } else {
+        wait_for_outputs(&shared, Duration::from_secs(60), true)
+    };
     let (main_missing, music_missing) = (main == Output::Missing, music == Output::Missing);
     if main_missing || music_missing {
         // Ask once per install about each cable; after that the red icon and
@@ -452,7 +458,14 @@ fn song_command_text() -> String {
 pub fn run(args: &[String]) {
     let dir = data_dir();
     crate::win::log::init(&dir.join("one-thing.log"));
-    logln!("starting {} {}", APP_NAME, env!("CARGO_PKG_VERSION"));
+    crate::win::log::log_crashes();
+    logln!(
+        "starting {} {} (options: {}; starts with Windows: {})",
+        APP_NAME,
+        env!("CARGO_PKG_VERSION"),
+        args.join(" "),
+        install::autostart_state()
+    );
     let has = |flag: &str| args.iter().any(|a| a == flag);
 
     if !has("--portable") && install::ensure_installed() {
@@ -462,10 +475,20 @@ pub fn run(args: &[String]) {
     // Only one copy at a time. The handle is kept for the life of the process.
     let mutex_name = HSTRING::from("Local\\one-thing-instance");
     let already_running = unsafe {
-        let _mutex = CreateMutexW(None, false, &mutex_name);
-        GetLastError() == ERROR_ALREADY_EXISTS
+        match CreateMutexW(None, false, &mutex_name) {
+            Ok(mutex) if GetLastError() == ERROR_ALREADY_EXISTS => {
+                // Let go of it before showing a message: held open, it would
+                // make the next start think a copy is still running.
+                let _ = CloseHandle(mutex);
+                true
+            }
+            Ok(_) => false,
+            // It exists but belongs to a copy run as administrator.
+            Err(_) => true,
+        }
     };
     if already_running {
+        logln!("another copy is already running; this one is closing");
         info_box("one thing is already running: look next to the clock.");
         return;
     }

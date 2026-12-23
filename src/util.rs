@@ -17,7 +17,14 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, contents)?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        // On the disk before it takes the old file's place, so losing power
+        // cannot leave an empty file behind.
+        file.sync_all()?;
+    }
     if std::fs::rename(&tmp, path).is_err() {
         // Something has the file open; fall back to writing in place.
         let result = std::fs::write(path, contents);
