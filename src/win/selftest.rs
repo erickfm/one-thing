@@ -556,14 +556,15 @@ pub fn run(out_path: &str) {
     probe_two_devices(&mut report);
     test_two_devices(&mut report);
     // Very last: it renames the devices.
-    let done = audio::name_cable_devices();
+    let (done, hidden) = audio::name_cable_devices();
     std::thread::sleep(Duration::from_secs(1));
     let names = |d| audio::device_names(d).unwrap_or_default();
     let (playback, recording) = (names(Direction::Render), names(Direction::Capture));
     let has = |list: &[String], start: &str| list.iter().any(|n| n.starts_with(&format!("{start} (")));
     report.check(
-        "VB-Cable devices get clear names",
-        done && has(&playback, audio::MAIN_NAME) && has(&playback, audio::MUSIC_NAME) && has(&recording, "sound - main + music"),
+        "virtual devices get clear names",
+        done && hidden.is_some()
+            && [&playback, &recording].iter().all(|l| has(l, audio::MAIN_NAME) && has(l, audio::MUSIC_NAME) && l.len() == 2),
         &format!("playback {playback:?}, recording {recording:?}"),
     );
     let name_of = |d: audio::Res<Option<wasapi::Device>>| d.ok().flatten().and_then(|d| d.get_friendlyname().ok()).unwrap_or_default();
@@ -574,12 +575,12 @@ pub fn run(out_path: &str) {
         main.starts_with(audio::MAIN_NAME) && music.starts_with(audio::MUSIC_NAME),
         &format!("main '{main}', music '{music}'"),
     );
-    audio::restore_cable_names();
+    audio::restore_cable_names(hidden.as_deref());
     std::thread::sleep(Duration::from_secs(1));
     let (playback, recording) = (names(Direction::Render), names(Direction::Capture));
     report.check(
         "names can be put back",
-        has(&playback, "CABLE Input") && has(&playback, "CABLE In 16ch") && has(&recording, "CABLE Output"),
+        has(&playback, "CABLE Input") && has(&playback, "Hi-Fi Cable Input") && has(&recording, "CABLE Output"),
         &format!("playback {playback:?}, recording {recording:?}"),
     );
     let _ = writeln!(report.text, "{}", if report.failed { "RESULT: FAILED" } else { "RESULT: ok" });

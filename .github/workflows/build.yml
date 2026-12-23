@@ -60,6 +60,29 @@ jobs:
           "installer exit code: $($p.ExitCode)"
           Start-Sleep -Seconds 10
 
+      - name: Install Hi-Fi Cable
+        shell: pwsh
+        timeout-minutes: 6
+        continue-on-error: true
+        run: |
+          curl.exe -sSL --fail -A "Mozilla/5.0" -o hifi.zip https://download.vb-audio.com/Download_CABLE/HiFiCableAsioBridgeSetup_v1007.zip
+          Expand-Archive hifi.zip hifi
+          $sig = Get-AuthenticodeSignature hifi\HiFiCableAsioBridgeSetup.exe
+          "installer signature: $($sig.Status) | $($sig.SignerCertificate.Subject) | until $($sig.SignerCertificate.NotAfter)"
+          if ($sig.SignerCertificate) {
+            Export-Certificate -Cert $sig.SignerCertificate -FilePath hifi.cer | Out-Null
+            Import-Certificate -FilePath hifi.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+          }
+          $p = Start-Process -FilePath hifi\HiFiCableAsioBridgeSetup.exe -ArgumentList '-i','-h' -PassThru
+          if (-not $p.WaitForExit(120000)) {
+            "installer still running after 2 minutes; windows open:"
+            Get-Process | Where-Object MainWindowTitle | Format-Table Name, MainWindowTitle -AutoSize | Out-String
+            $p.Kill()
+          } else { "installer exit code: $($p.ExitCode)" }
+          Start-Sleep -Seconds 10
+          Get-PnpDevice -FriendlyName '*Hi-Fi*' -ErrorAction SilentlyContinue | Format-Table Status, Present, Class, FriendlyName -AutoSize | Out-String
+          pnputil /enum-drivers | Select-String -Pattern 'VB-Audio' -Context 2,5 | Out-String
+
       - name: Diagnose
         shell: pwsh
         timeout-minutes: 2

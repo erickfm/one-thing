@@ -160,7 +160,8 @@ fn name_matches(name: &str, prefix: &str) -> bool {
 
 /// Any of VB-Cable's devices ("CABLE Input", "CABLE In 16ch", "CABLE Output").
 fn is_any_cable(name: &str, prefix: &str) -> bool {
-    name_matches(name, prefix) || name.to_lowercase().contains(CABLE_MAKER)
+    let lower = name.to_lowercase();
+    (!prefix.is_empty() && name_matches(name, prefix)) || lower.contains(CABLE_MAKER) || lower.contains(MUSIC_MAKER)
 }
 
 /// Ask Windows to schedule this thread as real-time audio, so a busy game or
@@ -193,20 +194,25 @@ pub fn default_output_name() -> Res<String> {
 /// streaming app say what they are.
 pub const MAIN_NAME: &str = "sound - main";
 pub const MUSIC_NAME: &str = "sound - music";
-/// VB-Cable's recording device carries both mixes together.
-const BOTH_NAME: &str = "sound - main + music";
 const CABLE_MAKER: &str = "vb-audio virtual cable";
+/// VB-Audio's second, separate virtual cable, which carries the music mix.
+const MUSIC_MAKER: &str = "vb-audio hi-fi cable";
 
-/// VB-Cable's second playback device ("CABLE In 16ch"), which carries the
-/// music mix, whatever it is currently called.
+/// The Hi-Fi Cable's devices, whatever they are currently called.
 fn is_music_cable(name: &str) -> bool {
-    let name = name.to_lowercase();
-    name.contains(CABLE_MAKER) && (name.contains("16") || name.starts_with(&format!("{MUSIC_NAME} (")))
+    name.to_lowercase().contains(MUSIC_MAKER)
 }
 
-/// VB-Cable's first device of one kind, whatever it is currently called.
+/// VB-Cable's spare 16-channel input. It cannot be open at the same time as
+/// the main one, so it is of no use here.
+fn is_spare_cable(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains(CABLE_MAKER) && name.contains("16")
+}
+
+/// VB-Cable's main device of one kind, whatever it is currently called.
 fn is_main_cable(name: &str) -> bool {
-    name.to_lowercase().contains(CABLE_MAKER) && !is_music_cable(name)
+    name.to_lowercase().contains(CABLE_MAKER) && !is_spare_cable(name)
 }
 
 /// Is this the device named by `prefix`? "CABLE Input" and "CABLE Output"
@@ -250,7 +256,7 @@ fn cable_devices(direction: Direction) -> Vec<(String, String)> {
     for device in &devices {
         let Ok(device) = device else { continue };
         if let (Ok(id), Ok(name)) = (device.get_id(), device.get_friendlyname()) {
-            if name.to_lowercase().contains(CABLE_MAKER) {
+            if is_any_cable(&name, "") {
                 found.push((id, name));
             }
         }
@@ -258,18 +264,25 @@ fn cable_devices(direction: Direction) -> Vec<(String, String)> {
     found
 }
 
-/// Give VB-Cable's devices names that say what they are for. Returns true
-/// once nothing is left to do.
-pub fn name_cable_devices() -> bool {
+/// Give the virtual devices names that say what they are for, and hide
+/// VB-Cable's spare input. Returns true once nothing is left to do, and the
+/// id of a device it hid.
+pub fn name_cable_devices() -> (bool, Option<String>) {
     let mut done = true;
+    let mut hidden = None;
     for direction in [Direction::Render, Direction::Capture] {
-        let render = matches!(direction, Direction::Render);
         for (id, name) in cable_devices(direction) {
-            let wanted = match (render, is_music_cable(&name)) {
-                (true, true) => MUSIC_NAME,
-                (true, false) => MAIN_NAME,
-                (false, _) => BOTH_NAME,
-            };
+            if is_spare_cable(&name) {
+                match crate::win::defaults::set_visible(&id, false) {
+                    Ok(()) => {
+                        logln!("hid the spare device '{name}'");
+                        hidden = Some(id);
+                    }
+                    Err(e) => logln!("could not hide '{name}': {e}"),
+                }
+                continue;
+            }
+            let wanted = if is_music_cable(&name) { MUSIC_NAME } else { MAIN_NAME };
             if name.starts_with(&format!("{wanted} (")) {
                 continue;
             }
@@ -282,23 +295,27 @@ pub fn name_cable_devices() -> bool {
             }
         }
     }
-    done
+    (done, hidden)
 }
 
-/// Undo `name_cable_devices`, for an uninstall that leaves VB-Cable in place.
-pub fn restore_cable_names() {
+/// Undo `name_cable_devices`, for an uninstall that leaves the drivers.
+pub fn restore_cable_names(hidden: Option<&str>) {
     for direction in [Direction::Render, Direction::Capture] {
         let render = matches!(direction, Direction::Render);
         for (id, name) in cable_devices(direction) {
-            let original = match (render, is_music_cable(&name)) {
-                (true, true) => "CABLE In 16ch",
-                (true, false) => "CABLE Input",
-                (false, _) => "CABLE Output",
+            let original = match (is_music_cable(&name), render) {
+                (true, true) => "Hi-Fi Cable Input",
+                (true, false) => "Hi-Fi Cable Output",
+                (false, true) => "CABLE Input",
+                (false, false) => "CABLE Output",
             };
-            if !name.starts_with(original) {
+            if !is_spare_cable(&name) && !name.starts_with(original) {
                 let _ = crate::win::defaults::rename(&id, original);
             }
         }
+    }
+    if let Some(id) = hidden {
+        let _ = crate::win::defaults::set_visible(id, true);
     }
 }
 
@@ -306,11 +323,7 @@ pub fn restore_cable_names() {
 /// read on this PC right now: (main, music).
 pub fn source_device_names() -> (String, String) {
     let name = |device: Res<Option<Device>>, fallback: &str| {
-        device
-            .ok()
-            .flatten()
-            .and_then(|d| d.get_friendlyname().ok())
-            .unwrap_or_else(|| format!("{fallback} (VB-Audio Virtual Cable)"))
+        device.ok().flatten().and_then(|d| d.get_friendlyname().ok()).unwrap_or_else(|| fallback.to_string())
     };
     (name(find_device("CABLE Input", Direction::Render), MAIN_NAME), name(find_music_device(), MUSIC_NAME))
 }
@@ -570,17 +583,13 @@ fn manage(shared: &Arc<Shared>) {
             && named_at.is_none_or(|at| at.elapsed() > Duration::from_secs(15))
         {
             named_at = Some(Instant::now());
-            // An earlier version hid the device now used for music.
-            let hidden = lock(&shared.config).hidden_device.take();
+            let (done, hidden) = name_cable_devices();
+            naming_tries = if done { 3 } else { naming_tries + 1 };
             if let Some(id) = hidden {
-                match crate::win::defaults::set_visible(&id, true) {
-                    Ok(()) => logln!("made the music device visible again"),
-                    Err(e) => logln!("could not show the music device again: {e}"),
-                }
-                let config = lock(&shared.config);
+                let mut config = lock(&shared.config);
+                config.hidden_device = Some(id);
                 let _ = config.save(&shared.config_path);
             }
-            naming_tries = if name_cable_devices() { 3 } else { naming_tries + 1 };
         }
         // Retried now and then, in case Windows switches it again.
         if real_run
@@ -752,7 +761,7 @@ fn render_once(shared: &Shared, music: bool) -> Result<(), (Output, String)> {
     let prefix = lock(&shared.config).output_device.clone();
     let found = if music { find_music_device() } else { find_device(&prefix, Direction::Render) };
     let device = found.map_err(|e| (Output::Error, e.to_string()))?.ok_or_else(|| {
-        let what = if music { "no music device (VB-Cable's second input)".to_string() } else { format!("no playback device named '{prefix}…'") };
+        let what = if music { "no music device (VB-Audio Hi-Fi Cable)".to_string() } else { format!("no playback device named '{prefix}…'") };
         (Output::Missing, what)
     })?;
     let name = device.get_friendlyname().unwrap_or_default();
