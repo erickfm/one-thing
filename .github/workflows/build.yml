@@ -167,11 +167,13 @@ jobs:
           "explorer running: $((Get-Process explorer -ErrorAction SilentlyContinue | Measure-Object).Count)"
           $i = Icons @(); $i
           Check 'icon is on the taskbar' ($i -match 'icons 1\b')
+          $number = [regex]::Match($i, 'icon number (\d+)').Groups[1].Value
           $i = Icons @('remove'); $i
           Check 'icon was taken away for the test' ($i -match 'icons left 0')
           Start-Sleep -Seconds 6
           $i = Icons @(); $i
           Check 'app put its missing icon back' ($i -match 'icons 1\b')
+          Check 'it is the same icon, so it stays pinned' ($i -match "icon number $number\b")
           # Signing in: the app starts before there is a taskbar.
           Get-Process one-thing | Stop-Process -Force
           taskkill /f /im explorer.exe
@@ -184,6 +186,7 @@ jobs:
           $i = Icons @(); $i
           Check 'app started without a taskbar and stayed running' ($early -eq 1)
           Check 'icon appeared once the taskbar did' ($i -match 'icons 1\b')
+          Check 'it has the same number as on any other start' ($i -match "icon number $number\b")
           "--- log after icon tests ---"
           Get-Content "$data\one-thing.log" -Tail 12
 
@@ -251,6 +254,52 @@ jobs:
           cmd /c "start `"`" $command"
           Start-Sleep -Seconds 6
           Check 'the start entry itself starts the app' ((Icons @()) -match 'icons 1\b')
+
+          # A click must count even if the menu's contents changed while it
+          # was open. Open the real menu, start a new app playing, then click.
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          Add-Type -TypeDefinition @'
+          using System; using System.Runtime.InteropServices;
+          public static class Menu {
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+            [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+            // What the taskbar sends when the icon is clicked.
+            public static void Open() { SetProcessDPIAware(); PostMessage(FindWindow("tray_icon_app", null), 6002, IntPtr.Zero, (IntPtr)0x201); PostMessage(FindWindow("tray_icon_app", null), 6002, IntPtr.Zero, (IntPtr)0x202); }
+            public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(300); mouse_event(2,0,0,0,UIntPtr.Zero); mouse_event(4,0,0,0,UIntPtr.Zero); }
+          }
+          '@
+          function ClickMenu($text, $during) {
+            [Menu]::Open()
+            Start-Sleep -Seconds 2
+            $h = [Menu]::FindWindow('#32768', $null)
+            if ($h -eq [IntPtr]::Zero) { return 'no menu opened' }
+            & $during
+            $named = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $text)
+            $item = [System.Windows.Automation.AutomationElement]::FromHandle($h).FindFirst([System.Windows.Automation.TreeScope]::Descendants, $named)
+            if (-not $item) { return "no item '$text'" }
+            $r = $item.Current.BoundingRectangle
+            [Menu]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+            Start-Sleep -Seconds 2
+            'clicked'
+          }
+          function Autostarts { $null -ne (Get-ItemProperty $run -ErrorAction SilentlyContinue).'one thing' }
+          $said = ClickMenu 'Start with Windows' { }
+          Check "menu click works ($said)" (-not (Autostarts))
+          $said = ClickMenu 'Start with Windows' {
+            Copy-Item .\one-thing.exe .\newapp.exe
+            Start-Process .\newapp.exe -ArgumentList '--tone','20','440'
+            # Also certain to change the menu, with or without a sound device.
+            Set-ItemProperty $run -Name 'one thing' -Value 'changed while open'
+            Start-Sleep -Seconds 4
+          }
+          # The click turns it off again; a lost click would leave it on.
+          Check "menu click counts though the menu changed while open ($said)" (-not (Autostarts))
+          Get-Process newapp -ErrorAction SilentlyContinue | Stop-Process -Force
+          $said = ClickMenu 'Start with Windows' { }
+          Check "menu turns it back on ($said)" (Autostarts)
 
           # Switched off on Task Manager's Startup page.
           $approved = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'

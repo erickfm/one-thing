@@ -384,7 +384,8 @@ pub fn uninstall(args: &[String]) {
     // What is left goes once this program has exited. The folder only if it
     // could not go above and has not been installed into again since.
     let folder = if leftover && !key_exists(UNINSTALL_KEY) {
-        format!(" & rmdir /s /q \"{}\"", dir.display())
+        // Looked at again at the last moment.
+        format!(" & reg query \"HKCU\\{UNINSTALL_KEY}\" >nul 2>&1 || rmdir /s /q \"{}\"", dir.display())
     } else {
         String::new()
     };

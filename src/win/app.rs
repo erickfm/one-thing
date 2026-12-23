@@ -13,11 +13,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::core::{w, HSTRING};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, SetTimer, TranslateMessage, MSG,
+    DispatchMessageW, GetMessageW, PeekMessageW, RegisterWindowMessageW, SendMessageW, SetTimer,
+    TranslateMessage, MSG, PM_NOREMOVE, WM_COMMAND,
 };
 
 fn help_text() -> String {
@@ -298,10 +299,19 @@ impl TraySlot {
             logln!("the tray icon is missing or out of date; adding it again");
             self.missing = true;
         }
-        // Take the old one away first.
-        self.icon = None;
-        self.icon = build_tray(view);
-        self.stale = false;
+        let Some(tray) = &self.icon else {
+            self.icon = build_tray(view);
+            return;
+        };
+        // Have the library add the same icon again, as when the taskbar
+        // restarts. A new icon would lose its pinned place by the clock.
+        unsafe {
+            let created = RegisterWindowMessageW(w!("TaskbarCreated"));
+            SendMessageW(HWND(tray.window_handle() as _), created, None, None);
+        }
+        // It adds what it last managed to show, so bring that up to date.
+        self.stale = tray.set_tooltip(Some(tooltip(view))).is_err()
+            || tray.set_icon(Some(icon(view.healthy()))).is_err();
     }
 }
 
@@ -646,6 +656,14 @@ pub fn run(args: &[String]) {
         }
 
         let now = make_view(&shared, &installing);
+        // A click in the menu arrives as a message after the menu closes.
+        // Changing the menu before reading it would lose the click.
+        let click_waiting = unsafe {
+            PeekMessageW(&mut MSG::default(), None, WM_COMMAND, WM_COMMAND, PM_NOREMOVE).as_bool()
+        };
+        if click_waiting {
+            continue;
+        }
         if now != view {
             tray.show(&view, &now);
             view = now;

@@ -6,7 +6,7 @@ use crate::logln;
 use crate::song::{line, pick, Track, NOTHING};
 use crate::util::{lock, write_atomic};
 use crate::win::audio::Shared;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Media::Control::{
@@ -22,7 +22,9 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 /// When the lookup now under way began.
 static LOOKUP: Mutex<Option<Instant>> = Mutex::new(None);
 /// After this long a stuck lookup is given up on and a new one may start.
+/// Each leaves a thread waiting, so the time doubles, up to half an hour.
 const GIVE_UP: Duration = Duration::from_secs(30);
+static GIVEN_UP: AtomicU32 = AtomicU32::new(0);
 
 fn tracks_blocking() -> windows::core::Result<Vec<Track>> {
     let manager = SessionManager::RequestAsync()?.join()?;
@@ -55,8 +57,12 @@ fn tracks_blocking() -> windows::core::Result<Vec<Track>> {
 pub fn tracks() -> Result<Vec<Track>, String> {
     {
         let mut running = lock(&LOOKUP);
-        if running.is_some_and(|since| since.elapsed() < GIVE_UP) {
-            return Err("the previous lookup has not finished".to_string());
+        if let Some(since) = *running {
+            let tries = GIVEN_UP.load(Ordering::Relaxed);
+            if since.elapsed() < GIVE_UP * (1 << tries.min(6)) {
+                return Err("the previous lookup has not finished".to_string());
+            }
+            GIVEN_UP.fetch_add(1, Ordering::Relaxed);
         }
         *running = Some(Instant::now());
     }
@@ -65,6 +71,7 @@ pub fn tracks() -> Result<Vec<Track>, String> {
         let _ = wasapi::initialize_mta();
         let result = tracks_blocking().map_err(|e| e.to_string());
         *lock(&LOOKUP) = None;
+        GIVEN_UP.store(0, Ordering::Relaxed);
         let _ = tx.send(result);
     });
     rx.recv_timeout(TIMEOUT).unwrap_or_else(|_| Err("Windows did not answer in time".to_string()))

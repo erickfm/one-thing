@@ -16,6 +16,9 @@ pub type Slots = [Option<String>; SLOTS];
 
 /// A default has to hold this long to count as the usual device.
 const SETTLED: Duration = Duration::from_secs(60);
+/// The same while the usual device is away: more likely a stand-in Windows
+/// picked than a new choice.
+const SETTLED_WHILE_AWAY: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long to wait for the usual device before using another one.
 const WAIT_FOR_USUAL: Duration = Duration::from_secs(60);
 /// The same when no usual device is known yet.
@@ -59,21 +62,17 @@ impl Keeper {
                 let waited = now - *self.on_cable_since[slot].get_or_insert(now);
                 if usual.is_some() {
                     usual
-                } else if slot < 3 {
+                } else {
                     let known = self.usual[slot].is_some();
                     let limit = if known { WAIT_FOR_USUAL } else { WAIT_UNKNOWN };
-                    let other = real.first().filter(|_| waited >= limit).cloned();
+                    // A wrong microphone would go unnoticed, so one is only
+                    // picked when there is no other; else the menu says so.
+                    let clear = slot < 3 || real.len() == 1;
+                    let other = real.first().filter(|_| clear && waited >= limit).cloned();
                     if known && other.is_some() {
                         self.stand_in[slot] = other.clone();
                     }
                     other
-                } else {
-                    // A wrong microphone would go unnoticed, so only an
-                    // unmistakable choice is made; otherwise the menu says so.
-                    match real {
-                        [only] if self.usual[slot].is_none() && waited >= WAIT_UNKNOWN => Some(only.clone()),
-                        _ => None,
-                    }
                 }
             } else {
                 self.on_cable_since[slot] = None;
@@ -84,7 +83,9 @@ impl Keeper {
                     self.stand_in[slot] = None;
                     match &self.seen[slot] {
                         Some((id, since)) if id == current => {
-                            if now - *since >= SETTLED {
+                            let away = self.usual[slot].is_some() && usual.is_none();
+                            let limit = if away { SETTLED_WHILE_AWAY } else { SETTLED };
+                            if now - *since >= limit && real.contains(current) {
                                 self.usual[slot] = Some(current.clone());
                             }
                         }
@@ -173,13 +174,42 @@ mod tests {
     }
 
     #[test]
-    fn a_microphone_is_never_guessed() {
+    fn a_device_windows_falls_back_to_is_not_learned() {
+        let t = Instant::now();
+        let mut k = Keeper::new(slots("headset", "headset-mic"));
+        let fallback = slots("monitor", "headset-mic");
+        step(&mut k, t, &fallback, &["monitor"], &["headset-mic"]);
+        step(&mut k, t + Duration::from_secs(600), &fallback, &["monitor"], &["headset-mic"]);
+        assert_eq!(k.usual[0].as_deref(), Some("headset"));
+        // A replacement used for hours is.
+        step(&mut k, t + Duration::from_secs(7200), &fallback, &["monitor"], &["headset-mic"]);
+        assert_eq!(k.usual[0].as_deref(), Some("monitor"));
+    }
+
+    #[test]
+    fn a_device_that_is_not_a_known_real_one_is_not_learned() {
+        let t = Instant::now();
+        let mut k = Keeper::default();
+        let odd = slots("unlisted", "unlisted");
+        step(&mut k, t, &odd, &["speakers"], &["mic"]);
+        step(&mut k, t + Duration::from_secs(9000), &odd, &["speakers"], &["mic"]);
+        assert_eq!(k.usual, Slots::default());
+    }
+
+    #[test]
+    fn a_microphone_is_only_picked_when_there_is_no_other() {
         let t = Instant::now();
         let later = t + Duration::from_secs(600);
         let on_cable = slots("speakers", "cable-mic");
         let mut known = Keeper::new(slots("speakers", "mic"));
-        step(&mut known, t, &on_cable, &["speakers"], &["webcam"]);
-        assert!(step(&mut known, later, &on_cable, &["speakers"], &["webcam"]).is_empty());
+        step(&mut known, t, &on_cable, &["speakers"], &["new-mic"]);
+        assert!(step(&mut known, t + Duration::from_secs(30), &on_cable, &["speakers"], &["new-mic"]).is_empty());
+        assert!(step(&mut known, later, &on_cable, &["speakers"], &["webcam", "new-mic"]).is_empty());
+        assert_eq!(step(&mut known, later, &on_cable, &["speakers"], &["new-mic"]).len(), 3);
+        // Her own microphone takes over again when it is back.
+        let stand_in = slots("speakers", "new-mic");
+        let back = step(&mut known, later + Duration::from_secs(60), &stand_in, &["speakers"], &["new-mic", "mic"]);
+        assert_eq!(back, (3..6).map(|s| (s, "mic".to_string())).collect::<Vec<_>>());
         let mut unknown = Keeper::default();
         step(&mut unknown, t, &on_cable, &["speakers"], &["a", "b"]);
         assert!(step(&mut unknown, later, &on_cable, &["speakers"], &["a", "b"]).is_empty());

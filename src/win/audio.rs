@@ -256,14 +256,14 @@ pub fn find_device(prefix: &str, direction: Direction) -> Res<Option<Device>> {
     Ok(renamed)
 }
 
-fn cable_devices(direction: Direction) -> Vec<(String, String)> {
+fn cable_devices(direction: Direction, prefix: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let Ok(enumerator) = DeviceEnumerator::new() else { return found };
     let Ok(devices) = enumerator.get_device_collection(direction) else { return found };
     for device in &devices {
         let Ok(device) = device else { continue };
         if let (Ok(id), Ok(name)) = (device.get_id(), device.get_friendlyname()) {
-            if is_any_cable(&name, "") {
+            if is_any_cable(&name, prefix) {
                 found.push((id, name));
             }
         }
@@ -285,7 +285,7 @@ fn wanted_name(name: &str) -> Option<&'static str> {
 /// Do the virtual devices all carry their clear names already?
 pub fn names_ok() -> bool {
     [Direction::Render, Direction::Capture].into_iter().all(|direction| {
-        cable_devices(direction)
+        cable_devices(direction, "")
             .iter()
             .all(|(_, name)| wanted_name(name).is_none_or(|w| name.starts_with(&format!("{w} ("))))
     })
@@ -298,7 +298,7 @@ pub fn name_cable_devices(hide: bool) -> (bool, Option<String>) {
     let mut done = true;
     let mut hidden = None;
     for direction in [Direction::Render, Direction::Capture] {
-        for (id, name) in cable_devices(direction) {
+        for (id, name) in cable_devices(direction, "") {
             let Some(wanted) = wanted_name(&name) else {
                 if hide {
                     match crate::win::defaults::set_visible(&id, false) {
@@ -346,7 +346,7 @@ pub fn name_devices_command() {
 pub fn restore_cable_names(hidden: Option<&str>) {
     for direction in [Direction::Render, Direction::Capture] {
         let render = matches!(direction, Direction::Render);
-        for (id, name) in cable_devices(direction) {
+        for (id, name) in cable_devices(direction, "") {
             let original = match (is_music_cable(&name), render) {
                 (true, true) => "Hi-Fi Cable Input",
                 (true, false) => "Hi-Fi Cable Output",
@@ -395,7 +395,7 @@ fn keep_defaults(keeper: &mut Keeper, cable_prefix: &str) -> (bool, bool) {
     let current = crate::win::defaults::current();
     let cables: HashSet<String> = [Direction::Render, Direction::Capture]
         .into_iter()
-        .flat_map(cable_devices)
+        .flat_map(|direction| cable_devices(direction, cable_prefix))
         .map(|(id, _)| id)
         .collect();
     let outputs = real_devices(Direction::Render, cable_prefix);
@@ -605,6 +605,7 @@ fn manage(shared: &Arc<Shared>) {
     let mut defaults_checked: Option<Instant> = None;
     let (mut cable_is_default, mut cable_is_default_mic) = (false, false);
     let mut listing_failed = false;
+    let mut stuck_tries: HashMap<(u32, u64, bool), u32> = HashMap::new();
     let mut last_found = Sessions::default();
     // Renaming VB-Cable's devices: a few tries, then leave them be.
     let mut naming_tries = 0u32;
@@ -720,12 +721,18 @@ fn manage(shared: &Arc<Shared>) {
             if finished && wanted.contains_key(key) {
                 // It died while still wanted: Windows refused or the stream
                 // broke. Try again, but not in a tight loop.
-                let wait = if stuck { 30 } else if c.started.elapsed() < Duration::from_secs(5) { 10 } else { 1 };
+                let wait = if stuck {
+                    // Each try can leave a thread waiting, so ease off.
+                    let tries = stuck_tries.entry(*key).or_insert(0u32);
+                    *tries += 1;
+                    (30u64 << (*tries - 1).min(6)).min(1800)
+                } else if c.started.elapsed() < Duration::from_secs(5) { 10 } else { 1 };
                 retry_at.insert(*key, Instant::now() + Duration::from_secs(wait));
             }
             false
         });
         retry_at.retain(|key, _| wanted.contains_key(key));
+        stuck_tries.retain(|key, _| wanted.contains_key(key));
 
         for (key, name) in &wanted {
             if captures.contains_key(key) {

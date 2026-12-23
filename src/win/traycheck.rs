@@ -36,6 +36,9 @@ fn icons() -> (usize, Vec<(HWND, u32)>) {
 pub fn run(out_path: &str, remove: bool) {
     let (windows, found) = icons();
     let mut text = format!("windows {windows}, icons {}\n", found.len());
+    for (_, id) in &found {
+        text += &format!("icon number {id}\n");
+    }
     if remove {
         for (hwnd, id) in found {
             let data = NOTIFYICONDATAW {
