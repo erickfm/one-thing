@@ -70,6 +70,7 @@ jobs:
           $sig = Get-AuthenticodeSignature hifi\HiFiCableAsioBridgeSetup.exe
           "installer signature: $($sig.Status) | $($sig.SignerCertificate.Subject)"
           Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          Add-Type -Namespace '' -Name Clicker -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, System.UIntPtr extra);'
           $auto = [System.Windows.Automation.AutomationElement]
           $p = Start-Process -FilePath hifi\HiFiCableAsioBridgeSetup.exe -ArgumentList '-i','-h' -PassThru
           # Windows asks whether to trust the driver's publisher. Click
@@ -83,13 +84,16 @@ jobs:
             $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
             foreach ($item in $all) {
               if ($item.Current.Name -ne 'Install') { continue }
-              "found '$($item.Current.Name)' ($($item.Current.ControlType.ProgrammaticName))"
-              try {
-                $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-                "clicked Install"
-              } catch { "could not click: $_" }
+              # It is not a standard button, so press it with the mouse.
+              $r = $item.Current.BoundingRectangle
+              $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2)
+              [Clicker]::SetCursorPos($x, $y) | Out-Null
+              [Clicker]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+              [Clicker]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+              "clicked Install at $x,$y"
+              break
             }
-            Start-Sleep -Seconds 5
+            Start-Sleep -Seconds 8
           }
           if ($p.HasExited) { "installer exit code: $($p.ExitCode)" } else { "installer did not finish"; $p.Kill() }
           Start-Sleep -Seconds 10
