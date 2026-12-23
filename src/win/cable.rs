@@ -39,13 +39,17 @@ fn system_tool(relative: &str) -> PathBuf {
 pub fn run_hidden(tool: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(system_tool(tool))
         .args(args)
+        // If we were started from PowerShell 7, its module path would stop
+        // Windows PowerShell from loading its own commands.
+        .env_remove("PSModulePath")
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("could not run {tool}: {e}"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
-        Err(format!("{tool} failed ({})", output.status))
+        let said: String = String::from_utf8_lossy(&output.stderr).trim().chars().take(300).collect();
+        Err(format!("{tool} failed ({}) {said}", output.status))
     }
 }
 
@@ -166,7 +170,11 @@ fn run_setup(params: &str) -> Result<(), InstallError> {
         // The shell wants a single-threaded apartment on the calling thread.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let (setup, dir) = fetch_setup()?;
+    let fetched = fetch_setup();
+    if fetched.is_err() {
+        clean_temp();
+    }
+    let (setup, dir) = fetched?;
     let result = run_elevated(&setup, params, &dir);
     let _ = std::fs::remove_dir_all(&dir);
     let code = result?;
