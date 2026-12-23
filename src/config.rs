@@ -25,6 +25,10 @@ pub struct Config {
     /// True once this program has installed VB-Cable itself, so uninstall
     /// only offers to remove a cable that it put there.
     pub installed_cable: bool,
+    /// The same for the second cable (Hi-Fi Cable), which carries the music.
+    pub installed_music_cable: bool,
+    /// The user has been asked once whether to install the second cable.
+    pub asked_music_cable: bool,
     /// VB-Cable's spare "16ch" device, hidden so it cannot be picked by
     /// mistake. Remembered so uninstall can show it again.
     pub hidden_device: Option<String>,
@@ -49,6 +53,8 @@ impl Default for Config {
             only_default_device: false,
             labels: BTreeMap::new(),
             installed_cable: false,
+            installed_music_cable: false,
+            asked_music_cable: false,
             hidden_device: None,
         }
     }

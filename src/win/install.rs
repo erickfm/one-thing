@@ -226,19 +226,15 @@ pub fn uninstall(args: &[String]) {
     logln!("uninstalling one thing {}", env!("CARGO_PKG_VERSION"));
     // Only offer to remove a cable this program installed.
     let config = crate::config::Config::load(&data_dir().join("config.json")).unwrap_or_default();
-    let we_installed_cable = config.installed_cable;
     let _ = wasapi::initialize_mta();
-    let cable_present = matches!(
-        crate::win::audio::find_device("CABLE Input", wasapi::Direction::Render),
-        Ok(Some(_))
-    );
-    let remove_cable = if quiet {
-        args.iter().any(|a| a == "--remove-cable")
-    } else {
-        // Take out the cable too if this program put it there. Windows asks
-        // for permission; saying no there just leaves it installed.
-        cable_present && we_installed_cable
-    };
+    let main_present =
+        matches!(crate::win::audio::find_device("CABLE Input", wasapi::Direction::Render), Ok(Some(_)));
+    let music_present = matches!(crate::win::audio::find_music_device(), Ok(Some(_)));
+    let all = quiet && args.iter().any(|a| a == "--remove-cable");
+    // Take out the cables too if this program put them there. Windows asks
+    // for permission; saying no there just leaves them installed.
+    let remove_main = main_present && (all || (!quiet && config.installed_cable));
+    let remove_music = music_present && (all || (!quiet && config.installed_music_cable));
 
     // Stop the copy in the tray and give it a moment to go.
     ask_running_copy_to_quit();
@@ -250,16 +246,16 @@ pub fn uninstall(args: &[String]) {
     }
     let _ = std::fs::remove_file(start_menu_shortcut());
 
-    if cable_present && !remove_cable {
-        // VB-Cable stays: give its devices their own names back.
+    if (main_present && !remove_main) || (music_present && !remove_music) {
+        // A cable stays: give its devices their own names back.
         crate::win::audio::restore_cable_names(config.hidden_device.as_deref());
     }
     let mut restart = "";
-    if remove_cable {
-        match crate::win::cable::uninstall() {
-            Ok(()) => restart = " Restart Windows to finish removing VB-Cable.",
-            Err(crate::win::cable::InstallError::Cancelled) => logln!("VB-Cable removal cancelled"),
-            Err(crate::win::cable::InstallError::Failed(e)) => logln!("VB-Cable removal failed: {e}"),
+    if remove_main || remove_music {
+        match crate::win::cable::uninstall(remove_main, remove_music) {
+            Ok(()) => restart = " Restart Windows to finish removing the audio drivers.",
+            Err(crate::win::cable::InstallError::Cancelled) => logln!("driver removal cancelled"),
+            Err(crate::win::cable::InstallError::Failed(e)) => logln!("driver removal failed: {e}"),
         }
     }
     crate::win::cable::clean_temp();

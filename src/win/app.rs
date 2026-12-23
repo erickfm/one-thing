@@ -47,12 +47,14 @@ Track 1 is the stream, track 2 is the Twitch VOD."
 const READY: &str = "one thing is ready.\n\n\
 Click the round icon next to the clock (it may be behind the ^ arrow) to pick your music apps and see the Streamlabs steps.";
 
-const CABLE_PROMPT: &str = "one thing needs VB-Cable, a free audio driver. Install it now?";
+const CABLE_PROMPT: &str = "one thing needs two free audio drivers from VB-Audio (VB-Cable and Hi-Fi Cable). \
+Install what is missing now?";
 
-const CABLE_RESTART: &str = "Restart Windows to finish installing VB-Cable.";
+const CABLE_RESTART: &str = "Restart Windows to finish installing the audio drivers.";
 
-const CABLE_MANUAL: &str = "VB-Cable could not be installed automatically.\n\n\
-Its download page will open: run VBCABLE_Setup_x64 as administrator, then restart Windows.";
+const CABLE_MANUAL: &str = "The audio drivers could not be installed automatically.\n\n\
+VB-Audio's page will open: install VB-CABLE and Hi-Fi Cable from it (run each setup as administrator), \
+then restart Windows.";
 
 /// Everything the menu shows. The menu is rebuilt only when this changes.
 #[derive(Clone, PartialEq)]
@@ -106,6 +108,12 @@ fn status_line(view: &View) -> String {
         Output::Starting => return "Starting…".to_string(),
         Output::Ok => {}
     }
+    match status.music_output {
+        Output::Missing => return "⚠  The second audio driver (Hi-Fi Cable) is not installed".to_string(),
+        Output::Error => return "⚠  The sound - music device is not responding: restart Windows".to_string(),
+        Output::Starting => return "Starting…".to_string(),
+        Output::Ok => {}
+    }
     if status.cable_is_default {
         return "⚠  Windows output is set to a \"sound -\" device: switch it to your headphones".to_string();
     }
@@ -126,11 +134,7 @@ fn status_line(view: &View) -> String {
     } else {
         view.labels(&view.music)
     };
-    if status.music_output == Output::Ok {
-        format!("✓  {music} → sound - music, everything else → sound - main")
-    } else {
-        format!("✓  sound - main has everything except {music}")
-    }
+    format!("✓  {music} → sound - music, everything else → sound - main")
 }
 
 fn build_menu(view: &View) -> Menu {
@@ -145,7 +149,7 @@ fn build_menu(view: &View) -> Menu {
         let _ = menu.append(&MenuItem::with_id("sound", "Open sound settings…", true, None));
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&label("Music apps (kept out of sound - main)"));
+    let _ = menu.append(&label("Music apps (tick them to send them to sound - music)"));
 
     let mut all: BTreeSet<String> = status.apps.clone();
     all.extend(view.music.iter().cloned());
@@ -183,11 +187,13 @@ fn build_menu(view: &View) -> Menu {
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
-    if matches!(status.output, Output::Missing | Output::Error) {
-        let text = match (view.installing, status.output) {
-            (true, _) => "Installing VB-Cable…",
-            (false, Output::Error) => "Reinstall VB-Cable…",
-            (false, _) => "Install VB-Cable…",
+    let broken = |o: Output| matches!(o, Output::Missing | Output::Error);
+    if broken(status.output) || broken(status.music_output) {
+        let missing = status.output == Output::Missing || status.music_output == Output::Missing;
+        let text = match (view.installing, missing) {
+            (true, _) => "Installing audio drivers…",
+            (false, true) => "Install audio drivers…",
+            (false, false) => "Reinstall audio drivers…",
         };
         let _ = menu.append(&MenuItem::with_id("install", text, !view.installing, None));
     }
@@ -216,51 +222,61 @@ fn tooltip(view: &View) -> String {
     format!("{APP_NAME}: {state}\nMusic apps: {music}").chars().take(120).collect()
 }
 
-/// Wait for the output thread to settle on a state other than "starting".
-fn wait_for_output(shared: &Shared, limit: Duration, want_ok: bool) -> Output {
+/// Wait until both outputs have left "starting" (or, with `want_ok`, are
+/// working), up to `limit`. Returns (main, music).
+fn wait_for_outputs(shared: &Shared, limit: Duration, want_ok: bool) -> (Output, Output) {
     let started = Instant::now();
     loop {
-        let output = lock(&shared.status).output;
-        let settled = if want_ok { output == Output::Ok } else { output != Output::Starting };
-        if settled || started.elapsed() >= limit {
-            return output;
+        let (main, music) = {
+            let status = lock(&shared.status);
+            (status.output, status.music_output)
+        };
+        let settled = |o: Output| if want_ok { o == Output::Ok } else { o != Output::Starting };
+        if (settled(main) && settled(music)) || started.elapsed() >= limit {
+            return (main, music);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
 }
 
-/// Install VB-Cable. Says nothing when it simply works, unless `announce`.
-/// Runs on its own thread.
+/// Install whichever cables are not working. Says nothing when it simply
+/// works, unless `announce`. Runs on its own thread.
 fn install_cable(shared: &Shared, installing: &AtomicBool, announce: bool) {
     if installing.swap(true, Ordering::SeqCst) {
         return;
     }
+    let (main, music) = wait_for_outputs(shared, Duration::from_secs(1), false);
+    let (need_main, need_music) = match (main != Output::Ok, music != Output::Ok) {
+        (false, false) => (true, true),
+        needs => needs,
+    };
     // Windows tends to make a new audio device the default. Remember what
     // she had, and put it back afterwards.
     let defaults = crate::win::defaults::current();
-    let result = cable::install();
+    let result = cable::install(need_main, need_music);
     crate::win::defaults::restore(&defaults);
     match result {
         Ok(()) => {
             {
                 let mut config = lock(&shared.config);
-                config.installed_cable = true;
+                config.installed_cable |= need_main;
+                config.installed_music_cable |= need_music;
                 let _ = config.save(&shared.config_path);
             }
-            // The output thread retries every two seconds.
-            let working = wait_for_output(shared, Duration::from_secs(30), true) == Output::Ok;
+            // The output threads retry every two seconds.
+            let (main, music) = wait_for_outputs(shared, Duration::from_secs(40), true);
             // The devices can appear a little after the installer exits.
             crate::win::defaults::restore(&defaults);
-            if !working {
+            if main != Output::Ok || music != Output::Ok {
                 info_box(CABLE_RESTART);
             } else if announce {
                 info_box(READY);
             }
         }
         // She said no at Windows' permission prompt; the menu still offers it.
-        Err(InstallError::Cancelled) => logln!("VB-Cable install cancelled at the permission prompt"),
+        Err(InstallError::Cancelled) => logln!("driver install cancelled at the permission prompt"),
         Err(InstallError::Failed(e)) => {
-            logln!("VB-Cable install failed: {e}");
+            logln!("driver install failed: {e}");
             warn_box(CABLE_MANUAL);
             cable::open(crate::packurl::CABLE_PAGE);
         }
@@ -275,19 +291,26 @@ fn first_run(shared: Arc<Shared>, installing: Arc<AtomicBool>, installed: bool, 
         warn_box("one thing lost its settings and has paused. Tick your music apps again, then choose Resume in its menu.");
         return;
     }
-    match wait_for_output(&shared, Duration::from_secs(8), false) {
-        Output::Missing => {
-            // Ask once per install; after that the red icon and menu say it.
-            let ask = installed || !std::mem::replace(&mut lock(&shared.config).asked_cable, true);
-            if ask {
-                let _ = lock(&shared.config).save(&shared.config_path);
-                if ask_box(CABLE_PROMPT) {
-                    install_cable(&shared, &installing, installed);
-                }
-            }
+    let (main, music) = wait_for_outputs(&shared, Duration::from_secs(8), false);
+    let (main_missing, music_missing) = (main == Output::Missing, music == Output::Missing);
+    if main_missing || music_missing {
+        // Ask once per install about each cable; after that the red icon and
+        // the menu say it.
+        let ask = {
+            let mut config = lock(&shared.config);
+            let ask = installed
+                || (main_missing && !config.asked_cable)
+                || (music_missing && !config.asked_music_cable);
+            config.asked_cable |= main_missing;
+            config.asked_music_cable |= music_missing;
+            let _ = config.save(&shared.config_path);
+            ask
+        };
+        if ask && ask_box(CABLE_PROMPT) {
+            install_cable(&shared, &installing, installed);
         }
-        _ if installed => info_box(READY),
-        _ => {}
+    } else if installed {
+        info_box(READY);
     }
 }
 

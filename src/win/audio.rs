@@ -79,6 +79,7 @@ impl Status {
     /// Everything is working and nothing is bypassing the mix.
     pub fn healthy(&self) -> bool {
         self.output == Output::Ok
+            && self.music_output == Output::Ok
             && !self.cable_is_default
             && !self.cable_is_default_mic
             && !self.paused

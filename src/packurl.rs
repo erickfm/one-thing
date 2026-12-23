@@ -1,6 +1,9 @@
 //! Finds the VB-Cable download link on VB-Audio's page.
 
 pub const CABLE_PAGE: &str = "https://vb-audio.com/Cable/";
+/// VB-Audio's second, separate virtual cable.
+pub const HIFI_PACK: &str =
+    "https://download.vb-audio.com/Download_CABLE/HiFiCableAsioBridgeSetup_v1007.zip";
 pub const FALLBACK_PACK: &str =
     "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip";
 

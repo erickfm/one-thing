@@ -3,7 +3,7 @@
 //! shipped inside this program.
 
 use crate::logln;
-use crate::packurl::{latest_pack_url, signature_is_vb_audio, CABLE_PAGE, FALLBACK_PACK};
+use crate::packurl::{latest_pack_url, signature_is_vb_audio, CABLE_PAGE, FALLBACK_PACK, HIFI_PACK};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject,
 use windows::Win32::UI::Shell::{
     ShellExecuteExW, ShellExecuteW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -93,7 +93,7 @@ pub fn open(target: &str) {
 
 /// Run a program as administrator and wait for it to finish. Returns its
 /// exit code.
-fn run_elevated(exe: &Path, params: &str, dir: &Path) -> Result<u32, InstallError> {
+fn run_elevated(exe: &Path, params: &str, dir: &Path, hide: bool) -> Result<u32, InstallError> {
     let verb = HSTRING::from("runas");
     let file = HSTRING::from(exe.as_os_str());
     let params = HSTRING::from(params);
@@ -105,7 +105,7 @@ fn run_elevated(exe: &Path, params: &str, dir: &Path) -> Result<u32, InstallErro
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
         lpDirectory: PCWSTR(dir.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
+        nShow: if hide { SW_HIDE.0 } else { SW_SHOWNORMAL.0 },
         ..Default::default()
     };
     unsafe {
@@ -127,32 +127,48 @@ fn run_elevated(exe: &Path, params: &str, dir: &Path) -> Result<u32, InstallErro
 
 const TEMP_PREFIX: &str = "one-thing-vbcable-";
 
-/// Download VB-Cable's installer from VB-Audio into a fresh temp folder and
-/// check its signature. Returns the installer and its folder.
-fn fetch_setup() -> Result<(PathBuf, PathBuf), String> {
+fn new_temp_dir() -> Result<PathBuf, String> {
     // An unpredictable folder name, so nothing can be waiting to swap files.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = std::env::temp_dir().join(format!("{TEMP_PREFIX}{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create a temp folder: {e}"))?;
+    Ok(dir)
+}
 
-    let page = dir.join("page.html");
-    let url = download(CABLE_PAGE, &page)
-        .ok()
-        .and_then(|_| std::fs::read(&page).ok())
-        .and_then(|bytes| latest_pack_url(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or_else(|| FALLBACK_PACK.to_string());
-    logln!("downloading VB-Cable from {url}");
-
-    let zip = dir.join("vbcable.zip");
-    download(&url, &zip)?;
-    run_hidden("tar.exe", &["-xf", &zip.to_string_lossy(), "-C", &dir.to_string_lossy()])?;
-
-    let setup = dir.join("VBCABLE_Setup_x64.exe");
+/// Download one installer from VB-Audio into its own folder under `dir`,
+/// unpack it and check its signature.
+fn fetch(dir: &Path, sub: &str, url: &str, exe: &str) -> Result<PathBuf, String> {
+    let folder = dir.join(sub);
+    std::fs::create_dir_all(&folder).map_err(|e| format!("could not create a temp folder: {e}"))?;
+    logln!("downloading {url}");
+    let zip = folder.join("download.zip");
+    download(url, &zip)?;
+    run_hidden("tar.exe", &["-xf", &zip.to_string_lossy(), "-C", &folder.to_string_lossy()])?;
+    let setup = folder.join(exe);
     if !setup.exists() {
-        return Err("the VB-Cable download did not contain VBCABLE_Setup_x64.exe".to_string());
+        return Err(format!("the download did not contain {exe}"));
     }
     verify_signature(&setup)?;
-    Ok((setup, dir))
+    Ok(setup)
+}
+
+/// The installers asked for: VB-Cable (the main cable) and/or the Hi-Fi
+/// Cable (the music one).
+fn fetch_setups(dir: &Path, main: bool, music: bool) -> Result<Vec<PathBuf>, String> {
+    let mut setups = Vec::new();
+    if main {
+        let page = dir.join("page.html");
+        let url = download(CABLE_PAGE, &page)
+            .ok()
+            .and_then(|_| std::fs::read(&page).ok())
+            .and_then(|bytes| latest_pack_url(&String::from_utf8_lossy(&bytes)))
+            .unwrap_or_else(|| FALLBACK_PACK.to_string());
+        setups.push(fetch(dir, "main", &url, "VBCABLE_Setup_x64.exe")?);
+    }
+    if music {
+        setups.push(fetch(dir, "music", HIFI_PACK, "HiFiCableAsioBridgeSetup.exe")?);
+    }
+    Ok(setups)
 }
 
 /// Delete the temp folders left by earlier installs.
@@ -165,32 +181,45 @@ pub fn clean_temp() {
     }
 }
 
-fn run_setup(params: &str) -> Result<(), InstallError> {
+fn run_setups(params: &str, main: bool, music: bool) -> Result<(), InstallError> {
     unsafe {
         // The shell wants a single-threaded apartment on the calling thread.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let fetched = fetch_setup();
-    if fetched.is_err() {
-        clean_temp();
-    }
-    let (setup, dir) = fetched?;
-    let result = run_elevated(&setup, params, &dir);
+    let dir = new_temp_dir()?;
+    let setups = match fetch_setups(&dir, main, music) {
+        Ok(setups) => setups,
+        Err(e) => {
+            clean_temp();
+            return Err(e.into());
+        }
+    };
+    let result = match setups.as_slice() {
+        [] => Ok(0),
+        [one] => run_elevated(one, params, &dir, false),
+        // Several: one administrator prompt for all of them, by having the
+        // command prompt run them one after the other.
+        many => {
+            let line: Vec<String> = many.iter().map(|s| format!("\"{}\" {params}", s.display())).collect();
+            run_elevated(&system_tool("cmd.exe"), &format!("/c \"{}\"", line.join(" & ")), &dir, true)
+        }
+    };
     let _ = std::fs::remove_dir_all(&dir);
     let code = result?;
-    logln!("VB-Cable installer ({params}) finished with exit code {code}");
+    logln!("driver installer ({params}; main {main}, music {music}) finished with exit code {code}");
     Ok(())
 }
 
-/// Download VB-Cable from VB-Audio, check its signature, and install it.
-/// Windows will ask for administrator approval and to trust the driver.
-pub fn install() -> Result<(), InstallError> {
+/// Download the virtual cables asked for from VB-Audio, check their
+/// signatures, and install them. Windows will ask for administrator approval
+/// and to trust each driver.
+pub fn install(main: bool, music: bool) -> Result<(), InstallError> {
     // -i installs, -h hides the installer's own window.
-    run_setup("-i -h")
+    run_setups("-i -h", main, music)
 }
 
-/// Remove VB-Cable, using VB-Audio's own installer.
-pub fn uninstall() -> Result<(), InstallError> {
+/// Remove the cables asked for, using VB-Audio's own installers.
+pub fn uninstall(main: bool, music: bool) -> Result<(), InstallError> {
     // -u uninstalls, -h hides the installer's own window.
-    run_setup("-u -h")
+    run_setups("-u -h", main, music)
 }
