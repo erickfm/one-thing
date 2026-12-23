@@ -7,6 +7,7 @@ mod diag;
 mod install;
 pub mod log;
 mod procs;
+mod song;
 
 use windows::core::HSTRING;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -20,7 +21,12 @@ pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = args.iter().position(|a| a == "--diagnose") {
         let out = args.get(i + 1).cloned().unwrap_or_else(|| "one-thing-diagnose.txt".into());
+        song::attach_console();
         diag::run(&out);
+        return;
+    }
+    if args.iter().any(|a| a == "--song") {
+        song::print_song();
         return;
     }
     app::run(&args);

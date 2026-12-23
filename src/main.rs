@@ -11,6 +11,7 @@ mod config;
 mod mixer;
 mod packurl;
 mod plan;
+mod song;
 #[cfg(windows)]
 mod win;
 

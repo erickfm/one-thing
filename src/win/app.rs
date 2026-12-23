@@ -191,6 +191,9 @@ pub fn run(args: &[String]) {
     let manager_shared = shared.clone();
     let manager = std::thread::spawn(move || audio::manager_loop(manager_shared));
 
+    let song_shared = shared.clone();
+    std::thread::spawn(move || crate::win::song::song_loop(song_shared));
+
     let installing = Arc::new(AtomicBool::new(false));
     let make_view = |shared: &Shared, installing: &AtomicBool| View {
         status: shared.status.lock().unwrap().clone(),

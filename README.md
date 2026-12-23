@@ -82,6 +82,22 @@ Things to know:
 - **This only affects the VOD.** Music played live can still get a DMCA
   notice against the live stream.
 
+## Current song (for MixItUp and overlays)
+
+One thing can report the song that is playing. It reads Windows' own media
+controls, so it works with Tidal, Spotify, YouTube Music in a browser, and
+most other players, and it replaces the old `getSpotifySong.js` script.
+
+- **MixItUp:** in the External Program action, run
+  `%LOCALAPPDATA%\one thing\one-thing.exe` with the argument `--song`. It
+  prints `Now playing: SONG by ARTIST`, or `No track is currently playing.`,
+  the same wording as the old script.
+- **Text file:** while the tray app runs it keeps
+  `%LOCALAPPDATA%\one thing\now-playing.txt` up to date, for a text source
+  that reads from a file.
+
+If several things are playing, the apps ticked as music win.
+
 ## If something is wrong
 
 - Tray menu > **Open log** shows what was captured and any errors.

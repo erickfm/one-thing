@@ -81,6 +81,19 @@ pub fn run(out_path: &str) {
         }
     );
 
+    let _ = writeln!(out, "\nnow playing (all apps Windows knows about):");
+    match crate::win::song::tracks() {
+        Ok(tracks) => {
+            for t in &tracks {
+                let _ = writeln!(out, "  {t:?}");
+            }
+            let _ = writeln!(out, "would report: {}", crate::song::line(crate::song::pick(&tracks, &config.music)));
+        }
+        Err(e) => {
+            let _ = writeln!(out, "  ERROR: {e}");
+        }
+    }
+
     print!("{out}");
     if let Err(e) = std::fs::write(out_path, &out) {
         eprintln!("could not write {out_path}: {e}");
