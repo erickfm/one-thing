@@ -258,7 +258,11 @@ pub fn uninstall(args: &[String]) {
     if remove_cable {
         cable_note = match crate::win::cable::uninstall() {
             Ok(()) => "\n\nVB-Cable was removed too. Restart Windows to finish removing it.",
-            Err(_) => {
+            Err(e) => {
+                match e {
+                    crate::win::cable::InstallError::Cancelled => logln!("VB-Cable removal cancelled"),
+                    crate::win::cable::InstallError::Failed(e) => logln!("VB-Cable removal failed: {e}"),
+                }
                 "\n\nVB-Cable could not be removed automatically. You can remove \
                  \"VB-Audio Virtual Cable\" from Windows' installed apps list."
             }
